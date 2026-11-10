@@ -78,6 +78,35 @@ cd server && node --test --test-force-exit $(ls tests/*.test.js | grep -v -e ae3
 
 Desde `server/`, ejecutar `npm ci --no-audit --no-fund` y `npm run test:unit` con Node.js 24 LTS. Esta selección usa dobles y fixtures en memoria. El workflow **AE4 CI** ejecuta las mismas pruebas y construye la imagen del backend en el runner sin publicarla. [Informe de implementación y verificación B01](portafolio/AE4/AE4_B01_CI_PIPELINE_REPORT.md).
 
+## Rendimiento (AE4)
+
+Medición real de latencia por request, hecha el 10/11/2026 sobre el stack de despliegue local (`./deploy/levantar.sh --sin-tunel`), entrando por Caddy en `http://127.0.0.1:8088`.
+
+- **Herramienta:** `deploy/carga/medir_latencia.js`, un script Node sin dependencias que cronometra cada request por separado (media, p50, p95, p99, máximo, requests/s y tasa de error).
+- **Máquina:** Linux 6.14 x86_64, 8 CPU, 7 GB de RAM. Todos los contenedores corren en el mismo equipo que el generador de carga.
+- **Escenario despachos:** cada usuario virtual hace tap (`POST /api/nfc/autenticar`) y Media Pinta (`POST /api/despachos`) en las canillas 1–7, con su propia tarjeta de prueba. La latencia informada es la de `POST /api/despachos`. Antes de cada corrida se ejecuta `reset-demo.sh`.
+- **Cómo reproducirlo:**
+  ```bash
+  BASE=http://127.0.0.1:8088 TERMINAL_TOKEN=... node deploy/carga/medir_latencia.js canillas 10 20
+  BASE=... TERMINAL_TOKEN=... TARJETAS=T1,T2,... node deploy/carga/medir_latencia.js despachos 10 15
+  ```
+
+| Endpoint | Concurrencia | Duración | Requests | req/s | Media | p95 | p99 | Errores |
+|---|---|---|---|---|---|---|---|---|
+| `GET /api/canillas` | 10 | 20 s | 8052 | 402,4 | 24,8 ms | 69,4 ms | 110,2 ms | 0 % |
+| `GET /api/canillas` | 50 | 20 s | 9607 | 477,7 | 104,2 ms | 166,0 ms | 190,2 ms | 0 % |
+| `POST /api/despachos` | 1 | 15 s | 1009 | 67,3 | 10,0 ms | 13,7 ms | 18,7 ms | 0 % |
+| `POST /api/despachos` | 5 | 15 s | 1442 | 96,1 | 44,9 ms | 82,4 ms | 99,2 ms | 3,05 % (409) |
+| `POST /api/despachos` | 10 | 15 s | 1424 | 94,7 | 98,2 ms | 145,8 ms | 168,0 ms | 1,83 % (409) |
+| `POST /api/despachos`, todos en la canilla 1 | 10 | 2 s | 184 | 87,6 | 99,4 ms | 141,4 ms | 147,7 ms | 0 % |
+
+**Cómo leer los errores:** los 409 de las corridas con 5 y 10 usuarios no son fallas. Son barriles agotados: en ambas hubo exactamente 1398 respuestas 201, que es todo el stock (6 barriles × 200 Medias Pintas + 198 del barril 1). No hubo errores 5xx.
+
+**Cuello de botella medido:**
+1. **Despachos.** El throughput se estanca en unos 95 req/s entre 5 y 10 usuarios mientras la latencia se duplica (Ley de Little: 10 / 0,098 s ≈ 102 req/s). Con todos los usuarios en una sola canilla el techo es casi el mismo (87,6 req/s), así que el bloqueo de la fila del barril (`UPDLOCK`) no es el limitante principal a esta carga, y el pool (`max: 50`) no se llena con 10 usuarios. El techo lo pone el trabajo síncrono por despacho (transacción SQL + Redis) en una sola instancia de la API; hace falta perfilar para separar CPU de la API y commit de SQL Server.
+2. **Outbox (parte asíncrona).** El publicador toma 50 eventos cada 2 s (`server/workers/outboxPublisher.js:15-16`), es decir unos **25 eventos/s**. Después de las corridas quedaron 3209 eventos pendientes, y se vaciaron a unos 250 cada 10 s. Con carga sostenida de 95 despachos/s la cola crece unos 70 eventos/s: la consistencia eventual del stock (canilla en "Sin Stock") se retrasa minutos, aunque el cobro sigue siendo inmediato y correcto.
+3. **Propuesta.** Que el publicador repita la lectura sin esperar mientras el lote venga lleno, y sumar una segunda instancia tomando pendientes con `UPDLOCK, READPAST` para que no publiquen el mismo evento. Para la API: medir CPU por contenedor y, si es la API, dos réplicas detrás de Caddy (mejora 11).
+
 ## Mejoras diagnosticadas
 
 Problemas detectados y **no** corregidos en esta entrega, presentados como *observación → diagnóstico → plan*. Las correcciones ya aplicadas en AE4 son: UPDLOCK en la lectura de stock (Padlet 2), idempotencia atómica `SET NX` + `GETDEL` de la sesión (Padlet 1), invalidación de caché al conectar/retirar barriles y comprobante sin UID completo ni saldo (Padlet 3).
@@ -92,7 +121,7 @@ Problemas detectados y **no** corregidos en esta entrega, presentados como *obse
 | 6 | `/api/health` abre una conexión AMQP en cada llamada | Costo de conexión por sondeo; también devuelve 503 si cae RabbitMQ aunque la API siga operativa | Reusar el canal compartido y separar liveness de readiness |
 | 7 | El Outbox Publisher corre con `setInterval` dentro de la API | Con dos réplicas ambas publicarían los mismos eventos | Proceso propio con una sola instancia, o `UPDLOCK, READPAST` al tomar pendientes |
 | 8 | Tokens fijos por rol, sin JWT | Credenciales compartidas y sin expiración | Login con JWT firmado (expiración, rol, sujeto) |
-| 9 | La "latencia media" de las pruebas de estrés baja al subir la carga | Se calcula como tiempo total ÷ N (inverso del throughput); no hay p95 | Medir la latencia por request (autocannon/k6) con media y p95 sobre el flujo de despacho |
+| 9 | La "latencia media" de las pruebas de estrés baja al subir la carga | Se calcula como tiempo total ÷ N (inverso del throughput); no hay p95 | **Hecho:** latencia por request con media y p95 en la sección *Rendimiento*; falta reemplazar las pruebas `ae3_*` |
 | 10 | Parte de las pruebas no ejercita código real y no hay E2E | `dia4`/`dia6` validan objetos locales; la pirámide queda sin el 10 % E2E | Reemplazarlas por pruebas con dobles sobre los servicios y sumar E2E del recorrido NFC → despacho → PDF |
 | 11 | CI B01 definido; registry, CD y alta disponibilidad pendientes | Pruebas y build sin publicación en GitHub Actions; primera corrida remota por verificar. Despliegue manual con una sola réplica | Verificar B01 por SHA; después, publicar por digest y evaluar redundancia y healthchecks |
 | 12 | `init-db.js` borra todas las tablas | Script pensado para desarrollo | Inicialización idempotente que solo crea el esquema si no existe |
