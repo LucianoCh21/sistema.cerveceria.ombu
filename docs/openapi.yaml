@@ -1,0 +1,348 @@
+openapi: 3.0.3
+info:
+  title: Cervecería Ombú — API (AE4, v1.0.0)
+  description: >
+    Contrato de la API REST de Cervecería Ombú, verificado contra las rutas actuales
+    (server/index.js y server/routes/*.js, tag v1.0.0). Autoservicio de canillas con tarjeta NFC:
+    tap (sesión efímera en Redis, TTL 45 s), cobro idempotente en una transacción SQL Server,
+    comprobante PDF y evento asíncrono DespachoRealizado (Outbox → RabbitMQ → worker de stock).
+    Ver el catálogo de eventos en docs/EVENTOS.md.
+
+    Autenticación: tokens por rol en la cabecera `Authorization: Bearer <token>`
+    (roles `terminal` y `admin`, server/middleware/auth.js). Sin token válido: 401;
+    con un rol no permitido: 403. Los errores de negocio usan el formato
+    `{ ok: false, error, codigo }`.
+  version: 1.0.0
+servers:
+  - url: /api
+    description: Mismo origen detrás de Caddy (despliegue con túnel HTTPS)
+  - url: http://localhost:3000/api
+    description: Desarrollo local
+tags:
+  - name: NFC
+  - name: Despachos
+  - name: Canillas
+  - name: Barriles
+  - name: Stock
+  - name: Salud
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Token de rol `terminal` o `admin` (valores en deploy/.env, nunca en el repositorio).
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Clave única por intento de cobro. Se reserva en Redis con SET NX EX 30; el resultado se conserva 300 s.
+      schema: { type: string }
+  schemas:
+    Error:
+      type: object
+      properties:
+        ok: { type: boolean, example: false }
+        error: { type: string }
+        codigo: { type: string }
+    ErrorSimple:
+      type: object
+      properties:
+        error: { type: string }
+    TapRequest:
+      type: object
+      required: [id_tarjeta, id_canilla]
+      properties:
+        id_tarjeta: { type: string, example: A1B2C3D4E5, description: "También se acepta `uid_tarjeta`." }
+        id_canilla: { type: integer, minimum: 1, example: 1, description: "Entero positivo; se acepta como texto numérico (\"3\")." }
+    TapResponse:
+      type: object
+      properties:
+        ok: { type: boolean }
+        sesionValida: { type: boolean }
+        id_tarjeta: { type: string }
+        uid_tarjeta: { type: string }
+        id_cliente: { type: integer, nullable: true }
+        cliente_nombre: { type: string }
+        saldo_disponible: { type: number }
+        id_canilla: { type: integer }
+        ttl_segundos: { type: integer, example: 45 }
+    Formato:
+      type: object
+      properties:
+        id: { type: integer }
+        nombre: { type: string, example: Media Pinta }
+        ml: { type: integer, example: 250 }
+        precio: { type: number, example: 1950 }
+        icon: { type: string }
+    FormatosResponse:
+      type: object
+      properties:
+        ok: { type: boolean }
+        id_canilla: { type: integer, nullable: true }
+        id_cerveza: { type: integer, nullable: true }
+        cerveza: { type: string, nullable: true }
+        sin_barril: { type: boolean, description: "Presente y true cuando la canilla no tiene barril conectado (formatos vacío)." }
+        codigo: { type: string, example: NO_ACTIVE_BARREL }
+        mensaje: { type: string }
+        formatos: { type: array, items: { $ref: '#/components/schemas/Formato' } }
+    DespachoRequest:
+      type: object
+      required: [id_tarjeta, id_canilla, id_formato]
+      description: El precio NO se envía; se obtiene de PrecioCerveza (precio vigente) dentro de la transacción.
+      properties:
+        id_tarjeta: { type: string }
+        id_canilla: { type: integer }
+        id_formato: { type: integer, minimum: 1 }
+    DespachoResponse:
+      type: object
+      properties:
+        ok: { type: boolean }
+        id_despacho: { type: string, description: BIGINT serializado como texto }
+        id_canilla: { type: integer }
+        id_barril: { type: integer }
+        cerveza: { type: string }
+        id_formato: { type: integer }
+        formato: { type: string }
+        mililitros_servidos: { type: integer }
+        precio_cobrado: { type: number }
+        saldo_restante: { type: number }
+        comprobante_url: { type: string }
+        evento_outbox_registrado: { type: boolean }
+        idempotencia_aplicada: { type: boolean, description: "true cuando se devuelve el resultado guardado de un reintento (HTTP 200)." }
+        fecha_hora: { type: string, format: date-time }
+    ConectarBarrilRequest:
+      type: object
+      required: [id_barril, id_canilla, id_empleado_conexion]
+      properties:
+        id_barril: { type: integer }
+        id_canilla: { type: integer }
+        id_empleado_conexion: { type: integer }
+    Canilla:
+      type: object
+      properties:
+        id_canilla: { type: integer }
+        numero: { type: integer }
+        estado: { type: string, enum: [Activa, Inactiva, Mantenimiento, Sin Stock, Bloqueada] }
+        id_barril: { type: integer, nullable: true }
+        litros_restantes: { type: number, nullable: true }
+        litros_totales: { type: number, nullable: true }
+        estado_barril: { type: string, nullable: true }
+  responses:
+    NoAutorizado:
+      description: Falta el token Bearer o no es válido.
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    Prohibido:
+      description: El token es válido pero el rol no tiene permiso.
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    ErrorInterno:
+      description: Error no controlado (por ejemplo, SQL Server caído).
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+paths:
+  /nfc/autenticar:
+    post:
+      tags: [NFC]
+      summary: Tap de tarjeta — abre la sesión efímera del grifo (Redis, TTL 45 s)
+      description: >
+        Valida la canilla (entero positivo, existente y 'Activa') y la tarjeta (existente, 'Activa',
+        saldo > 0) ANTES de crear la sesión `nfc:sesion:{id_tarjeta}` en Redis.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/TapRequest' } } }
+      responses:
+        '200': { description: Sesión creada, content: { application/json: { schema: { $ref: '#/components/schemas/TapResponse' } } } }
+        '400': { description: "MISSING_PARAMETERS o INVALID_TAP", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+        '402': { description: INSUFFICIENT_FUNDS (saldo 0), content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "CARD_INACTIVE, o rol sin permiso", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "CARD_NOT_FOUND o TAP_NOT_FOUND", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: TAP_INACTIVE (canilla no 'Activa'), content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '500': { $ref: '#/components/responses/ErrorInterno' }
+        '503': { description: SESSION_UNAVAILABLE (Redis no responde; falla cerrada), content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /nfc/sesion/{uid}:
+    get:
+      tags: [NFC]
+      summary: Consulta la sesión activa de una tarjeta
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: uid, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Sesión activa }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '404': { description: SESSION_EXPIRED }
+        '500': { $ref: '#/components/responses/ErrorInterno' }
+  /nfc/tarjetas:
+    get:
+      tags: [NFC]
+      summary: Lista de tarjetas (rol admin, o terminal cuando DEMO_MODE=true)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: "`{ ok: true, data: [...] }`" }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '500': { $ref: '#/components/responses/ErrorInterno' }
+  /nfc/formatos:
+    get:
+      tags: [NFC]
+      summary: Formatos y precios vigentes de la cerveza conectada en una canilla
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id_canilla, in: query, required: false, schema: { type: integer, minimum: 1 } }
+      responses:
+        '200':
+          description: >
+            Formatos de la cerveza conectada. Si la canilla no tiene barril: `formatos: []`,
+            `sin_barril: true`, `codigo: NO_ACTIVE_BARREL`.
+          content: { application/json: { schema: { $ref: '#/components/schemas/FormatosResponse' } } }
+        '400': { description: INVALID_TAP }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '404': { description: TAP_NOT_FOUND }
+        '500': { $ref: '#/components/responses/ErrorInterno' }
+  /despachos:
+    post:
+      tags: [Despachos]
+      summary: Cobra y registra un despacho (idempotente, transacción indivisible)
+      description: >
+        Reserva la Idempotency-Key (SET NX EX 30), consume la sesión del tap (GETDEL) y ejecuta una
+        transacción: bloquea el barril (UPDLOCK, ROWLOCK), obtiene el precio vigente de la base,
+        descuenta litros, debita saldo con UPDATE condicional, inserta Despacho y EventoOutbox, y confirma.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/DespachoRequest' } } }
+      responses:
+        '201': { description: Despacho registrado, content: { application/json: { schema: { $ref: '#/components/schemas/DespachoResponse' } } } }
+        '200': { description: Reintento con la misma clave; se devuelve el resultado original (idempotencia_aplicada true) }
+        '400': { description: "MISSING_IDEMPOTENCY_KEY, MISSING_PARAMETERS o INVALID_FORMAT" }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+        '402': { description: INSUFFICIENT_FUNDS (saldo insuficiente al debitar) }
+        '403': { description: "SESSION_EXPIRED, SESSION_TAP_MISMATCH, SESSION_ALREADY_USED o rol sin permiso" }
+        '409': { description: "IDEMPOTENCY_IN_PROGRESS, NO_ACTIVE_BARREL, PRICE_NOT_FOUND o INSUFFICIENT_STOCK" }
+        '500': { $ref: '#/components/responses/ErrorInterno' }
+        '503': { description: "IDEMPOTENCY_UNAVAILABLE o SESSION_UNAVAILABLE (Redis no responde; no se cobra)" }
+  /despachos/{id}/comprobante:
+    get:
+      tags: [Despachos]
+      summary: Comprobante PDF (tarjeta enmascarada, sin saldo)
+      description: >
+        Público. La tarjeta se muestra enmascarada (******D4E5) y no se incluye el saldo.
+        Limitación conocida: no verifica titularidad del despacho (ver Mejoras diagnosticadas).
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: PDF, content: { application/pdf: {} } }
+        '404': { description: Despacho no encontrado }
+        '500': { description: Error al generar el PDF }
+  /canillas:
+    get:
+      tags: [Canillas]
+      summary: Muro de canillas (público) con el barril conectado
+      responses:
+        '200': { description: Lista de canillas, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Canilla' } } } } }
+        '500': { description: Error interno, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorSimple' } } } }
+    post:
+      tags: [Canillas]
+      summary: Alta de canilla (admin)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '201': { description: Creada }
+        '400': { description: Campos faltantes o inválidos }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '500': { description: Error interno }
+  /canillas/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer } }
+    get:
+      tags: [Canillas]
+      summary: Detalle de canilla (público)
+      responses:
+        '200': { description: Canilla }
+        '404': { description: Canilla no encontrada }
+        '500': { description: Error interno }
+    put:
+      tags: [Canillas]
+      summary: Modificación de canilla (admin)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Actualizada }
+        '400': { description: Campos faltantes o inválidos }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '404': { description: Canilla no encontrada }
+        '500': { description: Error interno }
+    delete:
+      tags: [Canillas]
+      summary: Baja lógica de canilla (admin)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Desactivada }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '404': { description: Canilla no encontrada }
+        '500': { description: Error interno }
+  /barriles:
+    get:
+      tags: [Barriles]
+      summary: Barriles no retirados (admin)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Lista de barriles }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '500': { description: Error interno }
+  /barriles/conectar:
+    post:
+      tags: [Barriles]
+      summary: Conecta un barril a una canilla (admin, transacción SERIALIZABLE)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/ConectarBarrilRequest' } } }
+      responses:
+        '200': { description: Barril conectado; invalida la caché stock:muro:resumen }
+        '400': { description: "Faltan campos, o la canilla ya tiene un barril conectado" }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '404': { description: Barril no encontrado o 'Retirado' }
+        '409': { description: "El barril ya está conectado en otra canilla, o está 'Agotado'" }
+        '500': { description: Error interno }
+  /barriles/{id}:
+    delete:
+      tags: [Barriles]
+      summary: Retira un barril (baja lógica, admin)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      responses:
+        '204': { description: Retirado; invalida la caché stock:muro:resumen }
+        '400': { description: El barril ya estaba retirado }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '404': { description: Barril no encontrado }
+        '500': { description: Error interno }
+  /stock/resumen:
+    get:
+      tags: [Stock]
+      summary: Resumen de stock por canilla (admin), con caché Redis de 60 s
+      description: "`origen` indica `cache` o `sql-server`; si Redis falla se consulta SQL directamente."
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: "`{ origen, data: [...] }`" }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '500': { description: Error interno }
+  /health:
+    get:
+      tags: [Salud]
+      summary: Verificación activa de SQL Server, Redis y RabbitMQ
+      responses:
+        '200': { description: "`{ ok: true, servicios: { sqlserver: ok, redis: ok, rabbitmq: ok } }`" }
+        '503': { description: "Alguna dependencia caída: `{ ok: false, servicios: {...: caido} }`" }
