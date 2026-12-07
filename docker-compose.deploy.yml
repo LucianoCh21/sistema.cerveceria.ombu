@@ -5,12 +5,12 @@
 #
 # Qué cambia respecto del compose base:
 #  - Proyecto propio (ombu-deploy): volúmenes separados de los de desarrollo.
-#  - Credenciales de SQL Server y RabbitMQ, tokens y DEMO_MODE vienen de deploy/.env.
+#  - Credenciales de SQL Server y RabbitMQ y los secretos JWT_SECRET / COMPROBANTE_SECRET vienen de deploy/.env.
 #  - Los puertos internos se publican en 127.0.0.1 (ver deploy/.env), nunca en 0.0.0.0.
 #  - Caddy es el único punto de entrada: sirve el cliente y hace proxy de /api,
 #    así el navegador ve un solo origen (sin CORS) y las páginas estáticas piden basic_auth.
 #  - El cliente recibe un config.js generado en el arranque con API_BASE relativo
-#    y los tokens rotados (deploy/runtime/config.js, nunca se commitea).
+#    (deploy/runtime/config.js, nunca se commitea). No lleva tokens: se ingresa con usuario.
 
 name: ombu-deploy
 
@@ -39,10 +39,11 @@ services:
     environment:
       - DB_PASSWORD=${DB_PASSWORD:?Falta DB_PASSWORD en deploy/.env}
       - RABBITMQ_URL=amqp://${RABBITMQ_USER}:${RABBITMQ_PASS}@rabbitmq:5672
-      - ADMIN_TOKEN=${ADMIN_TOKEN:?Falta ADMIN_TOKEN en deploy/.env}
-      - TERMINAL_TOKEN=${TERMINAL_TOKEN:?Falta TERMINAL_TOKEN en deploy/.env}
-      - DEMO_MODE=${DEMO_MODE:-true}
+      - JWT_SECRET=${JWT_SECRET:?Falta JWT_SECRET en deploy/.env}
+      - COMPROBANTE_SECRET=${COMPROBANTE_SECRET:?Falta COMPROBANTE_SECRET en deploy/.env}
       - CLIENT_ORIGIN=${CLIENT_ORIGIN:-http://localhost}
+      # Caddy está delante de la API: confiar en 1 salto de proxy (IP real para rate limit y auditoría).
+      - TRUST_PROXY=${TRUST_PROXY:-1}
 
   worker:
     environment:
