@@ -78,18 +78,17 @@ describe('Test 1 – Unitario: escapeHTML (XSS Sanitización)', () => {
  * ═══════════════════════════════════════════════════════════════ */
 describe('Test 2 – Integración: POST /api/canillas → 201', () => {
     /**
-     * Helper: verifica si SQL Server está disponible.
+     * Helper: verifica si PostgreSQL está disponible.
      * Si Docker no está corriendo, el test se salta con un mensaje claro
      * en vez de fallar con un 500 que no aporta valor diagnóstico.
      */
-    async function sqlServerDisponible() {
+    async function baseDisponible() {
         try {
-            const { getConnection } = require('../config/db');
-            const pool = await Promise.race([
-                getConnection(),
+            const { ping } = require('../config/db');
+            await Promise.race([
+                ping(),
                 new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 2000))
             ]);
-            await pool.request().query('SELECT 1');
             return true;
         } catch {
             return false;
@@ -97,10 +96,10 @@ describe('Test 2 – Integración: POST /api/canillas → 201', () => {
     }
 
     it('debe crear una canilla y responder 201 con JSON válido', async (t) => {
-        // Pre-condición: SQL Server debe estar disponible
-        const dbOnline = await sqlServerDisponible();
+        // Pre-condición: PostgreSQL debe estar disponible
+        const dbOnline = await baseDisponible();
         if (!dbOnline) {
-            t.skip('SQL Server no disponible (Docker apagado) — ejecutar con la infra levantada');
+            t.skip('PostgreSQL no disponible (Docker apagado) — ejecutar con la infra levantada');
             return;
         }
 

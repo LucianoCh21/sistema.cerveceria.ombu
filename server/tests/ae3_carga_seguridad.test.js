@@ -23,8 +23,8 @@ describe('AE3 – Batería de Pruebas: Carga Concurrente y Blindaje de Endpoints
     after(async () => {
         // Cierre limpio de conexiones activas para permitir que el test runner finalice sin bloqueos
         try {
-            const { sql } = require('../config/db');
-            await sql.close();
+            const { pool } = require('../config/db');
+            await pool.end();
         } catch (_) {}
     });
 
