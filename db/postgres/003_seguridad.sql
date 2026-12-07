@@ -86,11 +86,16 @@ CREATE INDEX IF NOT EXISTS ix_auditoria_acceso_fecha
 -- ---------------------------------------------------------------------
 -- Roles y permisos iniciales (PLAN_FINAL_PLP3_Ombu.md, sección 5)
 -- ---------------------------------------------------------------------
+-- Conectar, cambiar o ajustar barriles: solo Admin y Encargado (regla del
+-- módulo de stock). El Cajero NO opera barriles.
+-- Además, sp_cambiar_barril_canilla y sp_ajustar_litros_barril exigen un
+-- EMPLEADO con rol Encargado (o Reposición): un usuario Admin que opere
+-- stock tiene que estar vinculado (usuario.id_empleado) a un empleado Encargado.
 
 INSERT INTO rol (nombre, descripcion) VALUES
     ('Admin',     'Administración total del sistema'),
     ('Encargado', 'Encargado del local: precios, stock y reportes'),
-    ('Cajero',    'Atención: carga de saldo y operación de barriles'),
+    ('Cajero',    'Atención: carga de saldo y consulta de stock'),
     ('Terminal',  'Terminal NFC de una canilla (dispositivo, no persona)')
 ON CONFLICT (nombre) DO NOTHING;
 
@@ -124,7 +129,6 @@ FROM (VALUES
     ('Encargado', 'stock.ajustar'),
     ('Encargado', 'stock.ver'),
     ('Encargado', 'tarjetas.recargar'),
-    ('Cajero',    'barriles.operar'),
     ('Cajero',    'stock.ver'),
     ('Cajero',    'tarjetas.recargar'),
     ('Terminal',  'despachos.operar')
@@ -132,3 +136,12 @@ FROM (VALUES
 JOIN rol r     ON r.nombre = m.rol
 JOIN permiso p ON p.codigo = m.permiso
 ON CONFLICT (id_rol, id_permiso) DO NOTHING;
+
+-- Corrección de la matriz (7/12): el Cajero ya no opera barriles. En una base
+-- donde ya se corrió la versión anterior de este script, se quita la asignación.
+DELETE FROM rol_permiso rp
+USING rol r, permiso p
+WHERE rp.id_rol = r.id_rol
+  AND rp.id_permiso = p.id_permiso
+  AND r.nombre = 'Cajero'
+  AND p.codigo = 'barriles.operar';
