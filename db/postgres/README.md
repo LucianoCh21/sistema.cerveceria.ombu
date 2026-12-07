@@ -1,6 +1,6 @@
 # Migraciones PostgreSQL · Cervecería Ombú
 
-Etapa 1 de la migración de SQL Server a PostgreSQL (después Supabase). Son scripts de texto plano, numerados y **re-ejecutables**: correrlos dos veces seguidas no falla ni duplica filas.
+Etapa 1 de la migración de SQL Server a PostgreSQL (después Supabase). Se corren en orden: `001` → `002` → `003` → `004` → `005` → `090`. Son scripts de texto plano, numerados y **re-ejecutables**: correrlos dos veces seguidas no falla ni duplica filas.
 
 | Orden | Script | Qué hace |
 |---|---|---|
@@ -8,14 +8,15 @@ Etapa 1 de la migración de SQL Server a PostgreSQL (después Supabase). Son scr
 | 2 | `002_stock.sql` | Módulo de stock de Luciano: estados nuevos de barril, `cerveza.stock_minimo_litros`, `recepcionbarriles`, `detallerecepcionbarril`, `movimientostockbarril`, vista `vw_stock_cervezas`, funciones `sp_cambiar_barril_canilla` y `sp_ajustar_litros_barril`, y triggers de auditoría. |
 | 3 | `003_seguridad.sql` | `usuario`, `rol`, `permiso`, `rol_permiso` y `auditoria_acceso`. Carga los roles y permisos. **No crea usuarios ni contraseñas.** |
 | 4 | `004_datos.sql` | Datos de demo: los de `schema.sql` (incluye 2504 despachos y 300 recargas históricos) más los barriles de prueba del módulo de stock. |
-| 5 | `090_rls.sql` | RLS en todas las tablas, con la política `backend_ombu` para `ombu_app`. Hay que volver a correrlo **cada vez que se agrega una tabla**. |
+| 5 | `005_search_path.sql` | Fija `search_path = public, pg_temp` en las 6 funciones (corrige el aviso "Function Search Path Mutable" de Supabase). Si se agrega una función, sumarla acá. |
+| 6 | `090_rls.sql` | RLS en todas las tablas, con la política `backend_ombu` para `ombu_app`. Hay que volver a correrlo **cada vez que se agrega una tabla**. |
 | — | `verificaciones.sql` | Pruebas (no modifica datos). Ver más abajo. |
 
 ## Cómo correrlos con `psql`
 
 ```bash
 export PGURL="postgresql://USUARIO@HOST:PUERTO/BASE"   # la contraseña, en ~/.pgpass o PGPASSWORD
-for f in 001_esquema 002_stock 003_seguridad 004_datos 090_rls; do
+for f in 001_esquema 002_stock 003_seguridad 004_datos 005_search_path 090_rls; do
   psql "$PGURL" -X -v ON_ERROR_STOP=1 -f "db/postgres/$f.sql" || break
 done
 psql "$PGURL" -X -v ON_ERROR_STOP=1 -f db/postgres/verificaciones.sql
@@ -32,7 +33,7 @@ El servicio `postgres` de `docker-compose.yml` tiene el perfil `postgres`, así 
 
 ```bash
 docker compose up -d postgres
-for f in 001_esquema 002_stock 003_seguridad 004_datos 090_rls; do
+for f in 001_esquema 002_stock 003_seguridad 004_datos 005_search_path 090_rls; do
   docker exec -i ombu-postgres sh -c 'psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -f /migraciones/'"$f"'.sql' || break
 done
 docker exec -i ombu-postgres sh -c 'psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f /migraciones/verificaciones.sql'
