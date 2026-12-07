@@ -2,6 +2,7 @@ const { withTransaction } = require('../config/db');
 const { getNfcSession, setIdempotencyResult, reservarIdempotencia, liberarIdempotencia, consumirNfcSession } = require('../config/redis');
 const tarjetaRepo = require('../repositories/tarjetaRepo');
 const despachoRepo = require('../repositories/despachoRepo');
+const { urlFirmada } = require('./comprobanteFirma');
 
 /**
  * Servicio de Negocio de Despachos y Cobros Transaccionales
@@ -214,7 +215,8 @@ class DespachoService {
             importe_debitado: precioCobrado,
             precio_cobrado: precioCobrado,
             saldo_restante: Number(tarjetaActualizada.saldo_actual),
-            comprobante_url: `/api/despachos/${despachoInsertado.id_despacho}/comprobante`,
+            // Enlace firmado que vence en 15 min (no se puede adivinar por id consecutivo)
+            comprobante_url: urlFirmada(despachoInsertado.id_despacho),
             evento_outbox_registrado: true,
             fecha_hora: despachoInsertado.fecha_hora
         };
