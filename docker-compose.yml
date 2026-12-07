@@ -77,7 +77,11 @@ services:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
       - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672
-      - CLIENT_ORIGIN=http://localhost:${CLIENT_PORT:-8080}
+      - CLIENT_ORIGIN=${CLIENT_ORIGIN:-http://localhost:8080}
+      # Secretos del módulo de seguridad: salen del .env (sin valores por defecto; sin ellos la API no arranca)
+      - JWT_SECRET=${JWT_SECRET:-}
+      - COMPROBANTE_SECRET=${COMPROBANTE_SECRET:-}
+      - TRUST_PROXY=${TRUST_PROXY:-}
     ports:
       - "${PORT:-3000}:3000"
     volumes:
