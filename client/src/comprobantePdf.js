@@ -9,26 +9,38 @@ const ComprobanteManager = {
     },
 
     /**
+     * URL absoluta del comprobante. Etapa 3: el servidor solo entrega el PDF con el enlace
+     * FIRMADO que devuelve el despacho (comprobante_url, vence en 15 min).
+     */
+    urlComprobante(urlFirmada) {
+        if (!urlFirmada) return null;
+        const origen = this.API_BASE.replace(/\/api\/?$/, '');
+        return /^https?:\/\//.test(urlFirmada) ? urlFirmada : origen + urlFirmada;
+    },
+
+    /**
      * Abre el comprobante PDF oficial emitido por el backend en una nueva pestaña
      * @param {number|string} idDespacho - ID del despacho procesado
+     * @param {string} urlFirmada - comprobante_url de la respuesta del despacho
      */
-    abrirEnPestana(idDespacho) {
-        if (!idDespacho) {
-            console.error('ID de despacho requerido para abrir el comprobante.');
+    abrirEnPestana(idDespacho, urlFirmada) {
+        const url = this.urlComprobante(urlFirmada);
+        if (!idDespacho || !url) {
+            console.error('Falta el enlace firmado del comprobante.');
             return;
         }
-        const url = `${this.API_BASE}/despachos/${idDespacho}/comprobante`;
-        window.open(url, '_blank');
+        window.open(url, '_blank', 'noopener');
     },
 
     /**
      * Descarga forzada del comprobante PDF en disco del cliente
      * @param {number|string} idDespacho - ID del despacho procesado
+     * @param {string} urlFirmada - comprobante_url de la respuesta del despacho
      */
-    async descargarArchivo(idDespacho) {
-        if (!idDespacho) return;
+    async descargarArchivo(idDespacho, urlFirmada) {
+        const url = this.urlComprobante(urlFirmada);
+        if (!idDespacho || !url) return;
         try {
-            const url = `${this.API_BASE}/despachos/${idDespacho}/comprobante`;
             const response = await fetch(url);
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             
@@ -44,7 +56,7 @@ const ComprobanteManager = {
         } catch (error) {
             console.error('Error al descargar comprobante PDF:', error);
             // Fallback directo a ventana nueva
-            this.abrirEnPestana(idDespacho);
+            this.abrirEnPestana(idDespacho, urlFirmada);
         }
     }
 };

@@ -17,8 +17,8 @@
         }
     }
 
+    // Etapa 3: no hay tokens en el cliente. Cada persona (y cada terminal) ingresa con su usuario.
     window.OMBU_CONFIG = {
-        API_BASE: apiBase,
-        TERMINAL_TOKEN: 'terminal-secret-token-ombu'
+        API_BASE: apiBase
     };
 })();
