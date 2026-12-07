@@ -24,3 +24,6 @@ evaluacion_calidad_iso25000*
 
 # Archivos generados por deploy/levantar.sh (tokens, URL del túnel, logs)
 deploy/runtime/
+
+# Material de trabajo local (no se sube)
+scratch/
