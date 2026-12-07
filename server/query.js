@@ -1,20 +1,21 @@
 #!/usr/bin/env node
 const readline = require('readline');
-const { getConnection, sql } = require('./config/db');
+const { query, ping } = require('./config/db');
 
 async function executeQuery(queryText) {
     if (!queryText.trim()) return;
     try {
-        const pool = await getConnection();
         const start = Date.now();
-        const result = await pool.request().query(queryText);
+        const resultados = await query(queryText);
         const duration = Date.now() - start;
+        // Con varias sentencias separadas por ';' pg devuelve un resultado por sentencia: se muestra el último.
+        const result = Array.isArray(resultados) ? resultados[resultados.length - 1] : resultados;
 
-        if (result.recordset && result.recordset.length > 0) {
-            console.log(`\n📋 Resultado (${result.recordset.length} fila${result.recordset.length > 1 ? 's' : ''}, ${duration}ms):`);
-            console.table(result.recordset);
-        } else if (result.rowsAffected && result.rowsAffected.length > 0) {
-            console.log(`\n✅ Operación ejecutada con éxito. Filas afectadas: ${result.rowsAffected[0]} (${duration}ms)`);
+        if (result.command === 'SELECT' && result.rows.length > 0) {
+            console.log(`\n📋 Resultado (${result.rows.length} fila${result.rows.length > 1 ? 's' : ''}, ${duration}ms):`);
+            console.table(result.rows);
+        } else if (result.command !== 'SELECT' && result.rowCount !== null) {
+            console.log(`\n✅ Operación ejecutada con éxito (${result.command}). Filas afectadas: ${result.rowCount} (${duration}ms)`);
         } else {
             console.log(`\n⚠️ La consulta no retornó registros (${duration}ms).`);
         }
@@ -35,16 +36,16 @@ async function main() {
     // Modo interactivo (consola interactiva para practicar SELECTs)
     console.log(`========================================================`);
     console.log(`🍺 Consola Interactiva SQL - Cervecería Ombú (OmbuDB)`);
-    console.log(`Escribí tu consulta SQL (ej: SELECT * FROM Canilla)`);
+    console.log(`Escribí tu consulta SQL (ej: SELECT * FROM canilla)`);
     console.log(`Para salir escribí 'exit' o presioná Ctrl+C`);
     console.log(`========================================================\n`);
 
     try {
-        await getConnection();
-        console.log(`✅ Conexión establecida con SQL Server (localhost:1433 / OmbuDB)\n`);
+        await ping();
+        console.log(`✅ Conexión establecida con PostgreSQL (DATABASE_URL)\n`);
     } catch (err) {
-        console.error(`❌ No se pudo conectar a SQL Server.`);
-        console.error(`Asegurate de haber levantado el contenedor: sudo docker start sqlserver\n`);
+        console.error(`❌ No se pudo conectar a PostgreSQL: ${err.message}`);
+        console.error(`Revisá DATABASE_URL en el .env y que la base esté levantada (docker compose up -d postgres).\n`);
         process.exit(1);
     }
 
