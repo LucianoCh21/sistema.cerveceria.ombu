@@ -1,24 +1,32 @@
 openapi: 3.0.3
 info:
-  title: Cervecería Ombú — API (AE4, v1.0.0)
+  title: Cervecería Ombú — API
   description: >
-    Contrato de la API REST de Cervecería Ombú, verificado contra las rutas actuales
-    (server/index.js y server/routes/*.js, tag v1.0.0). Autoservicio de canillas con tarjeta NFC:
-    tap (sesión efímera en Redis, TTL 45 s), cobro idempotente en una transacción SQL Server,
-    comprobante PDF y evento asíncrono DespachoRealizado (Outbox → RabbitMQ → worker de stock).
-    Ver el catálogo de eventos en docs/EVENTOS.md.
+    Contrato de la API REST de Cervecería Ombú (server/index.js y server/routes/*.js).
+    Autoservicio de canillas con tarjeta NFC: tap (sesión efímera en Redis, TTL 45 s), cobro
+    idempotente en una transacción PostgreSQL, comprobante PDF con enlace firmado y evento
+    asíncrono DespachoRealizado (Outbox → RabbitMQ → worker de stock). Ver docs/EVENTOS.md.
 
-    Autenticación: tokens por rol en la cabecera `Authorization: Bearer <token>`
-    (roles `terminal` y `admin`, server/middleware/auth.js). Sin token válido: 401;
-    con un rol no permitido: 403. Los errores de negocio usan el formato
-    `{ ok: false, error, codigo }`.
-  version: 1.0.0
+
+    **Seguridad (etapa 3).** Todo `/api` exige un JWT de acceso en `Authorization: Bearer <jwt>`
+    salvo la lista explícita de rutas públicas: `GET /health`, `POST /auth/login`,
+    `POST /auth/refresh`, `POST /auth/logout` y `GET /despachos/{id}/comprobante` (protegido por
+    una firma HMAC con vencimiento). El JWT dura 15 minutos; la sesión se renueva con el refresh
+    token de la cookie httpOnly `ombu_refresh` (8 h, rotación en cada uso). Sin token, con token
+    vencido o inválido: **401**. Con token válido pero sin el permiso: **403** `SIN_PERMISO`
+    (se registra en `auditoria_acceso`). Cada operación indica su permiso en `x-permisos`
+    (alcanza con tener uno de la lista). Matriz completa en docs/ROLES_Y_PERMISOS.md.
+    Los errores usan el formato `{ ok: false, error, codigo }`.
+  version: 2.0.0
 servers:
   - url: /api
-    description: Mismo origen detrás de Caddy (despliegue con túnel HTTPS)
+    description: Mismo origen detrás de Caddy (despliegue)
   - url: http://localhost:3000/api
-    description: Desarrollo local
+    description: Desarrollo local (CORS solo para CLIENT_ORIGIN, con credenciales)
 tags:
+  - name: Autenticación
+  - name: Usuarios
+  - name: Recargas
   - name: NFC
   - name: Despachos
   - name: Canillas
@@ -26,12 +34,23 @@ tags:
   - name: Stock
   - name: Salud
 
+security:
+  - bearerAuth: []
+
 components:
   securitySchemes:
     bearerAuth:
       type: http
       scheme: bearer
-      description: Token de rol `terminal` o `admin` (valores en deploy/.env, nunca en el repositorio).
+      bearerFormat: JWT
+      description: >
+        JWT HS256 (issuer `ombu-api`, audience `ombu-panel`, 15 min) que devuelve `POST /auth/login`
+        o `POST /auth/refresh`. Lleva el id del usuario, su rol, sus permisos y su empleado.
+    cookieRefresh:
+      type: apiKey
+      in: cookie
+      name: ombu_refresh
+      description: Refresh token opaco (httpOnly, Secure, SameSite=Strict, Path=/api/auth). En Redis solo se guarda su hash SHA-256.
   parameters:
     IdempotencyKey:
       name: Idempotency-Key
@@ -39,6 +58,11 @@ components:
       required: true
       description: Clave única por intento de cobro. Se reserva en Redis con SET NX EX 30; el resultado se conserva 300 s.
       schema: { type: string }
+    IdUsuario:
+      name: id
+      in: path
+      required: true
+      schema: { type: integer, minimum: 1 }
   schemas:
     Error:
       type: object
@@ -50,6 +74,82 @@ components:
       type: object
       properties:
         error: { type: string }
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string, format: password }
+    UsuarioSesion:
+      type: object
+      properties:
+        id: { type: integer }
+        nombre: { type: string }
+        email: { type: string }
+        rol: { type: string, enum: [Admin, Encargado, Cajero, Terminal] }
+        permisos: { type: array, items: { type: string }, example: [stock.ver, tarjetas.recargar] }
+        id_empleado: { type: integer, nullable: true }
+    SesionResponse:
+      type: object
+      description: Respuesta de login, refresh y cambio de contraseña. Además pone la cookie `ombu_refresh`.
+      properties:
+        ok: { type: boolean }
+        access_token: { type: string }
+        token_type: { type: string, example: Bearer }
+        expires_in: { type: integer, example: 900 }
+        usuario: { $ref: '#/components/schemas/UsuarioSesion' }
+    CambioPasswordRequest:
+      type: object
+      required: [actual, nueva]
+      properties:
+        actual: { type: string, format: password }
+        nueva: { type: string, format: password, minLength: 8, maxLength: 72 }
+    Usuario:
+      type: object
+      properties:
+        id_usuario: { type: integer }
+        nombre: { type: string }
+        email: { type: string }
+        rol: { type: string }
+        activo: { type: boolean }
+        id_empleado: { type: integer, nullable: true }
+        empleado_nombre: { type: string, nullable: true }
+        empleado_apellido: { type: string, nullable: true }
+        intentos_fallidos: { type: integer }
+        bloqueado_hasta: { type: string, format: date-time, nullable: true }
+        ultimo_acceso: { type: string, format: date-time, nullable: true }
+    CrearUsuarioRequest:
+      type: object
+      required: [nombre, email, rol, password]
+      properties:
+        nombre: { type: string, maxLength: 120 }
+        email: { type: string, format: email, maxLength: 120 }
+        rol: { type: string, enum: [Admin, Encargado, Cajero, Terminal] }
+        password: { type: string, format: password, minLength: 8 }
+        id_empleado: { type: integer, nullable: true, description: "Empleado existente sin usuario. Un usuario Terminal no se vincula." }
+    ActualizarUsuarioRequest:
+      type: object
+      description: Al menos uno de los dos. Un Admin no puede cambiar su propio rol ni desactivarse (409 CAMBIO_PROPIO).
+      properties:
+        rol: { type: string, enum: [Admin, Encargado, Cajero, Terminal] }
+        activo: { type: boolean }
+    RecargaRequest:
+      type: object
+      required: [monto, medio_pago]
+      properties:
+        monto: { type: string, pattern: '^\d{1,9}(\.\d{1,2})?$', example: '5000.00', description: "Positivo, hasta 2 decimales, máximo 100000. También se acepta como número." }
+        medio_pago: { type: string, enum: [Efectivo, Débito, Crédito, Transferencia, Billetera Virtual] }
+    Recarga:
+      type: object
+      properties:
+        id_recarga: { type: integer }
+        id_tarjeta: { type: string }
+        monto: { type: number }
+        medio_pago: { type: string }
+        saldo_anterior: { type: number }
+        saldo_actual: { type: number }
+        id_empleado: { type: integer, description: Empleado vinculado al usuario que hizo la recarga }
+        fecha_hora: { type: string, format: date-time }
     TapRequest:
       type: object
       required: [id_tarjeta, id_canilla]
@@ -90,7 +190,7 @@ components:
     DespachoRequest:
       type: object
       required: [id_tarjeta, id_canilla, id_formato]
-      description: El precio NO se envía; se obtiene de PrecioCerveza (precio vigente) dentro de la transacción.
+      description: El precio NO se envía; se obtiene del precio vigente dentro de la transacción.
       properties:
         id_tarjeta: { type: string }
         id_canilla: { type: integer }
@@ -108,17 +208,17 @@ components:
         mililitros_servidos: { type: integer }
         precio_cobrado: { type: number }
         saldo_restante: { type: number }
-        comprobante_url: { type: string }
+        comprobante_url: { type: string, example: '/api/despachos/42/comprobante?exp=1765000000&firma=…', description: Enlace firmado (HMAC-SHA256), vence en 15 minutos }
         evento_outbox_registrado: { type: boolean }
         idempotencia_aplicada: { type: boolean, description: "true cuando se devuelve el resultado guardado de un reintento (HTTP 200)." }
         fecha_hora: { type: string, format: date-time }
     ConectarBarrilRequest:
       type: object
-      required: [id_barril, id_canilla, id_empleado_conexion]
+      required: [id_barril, id_canilla]
+      description: El empleado que conecta se toma del usuario logueado (`id_empleado` del JWT); cualquier id de empleado en el cuerpo se ignora.
       properties:
         id_barril: { type: integer }
         id_canilla: { type: integer }
-        id_empleado_conexion: { type: integer }
     Canilla:
       type: object
       properties:
@@ -131,16 +231,162 @@ components:
         estado_barril: { type: string, nullable: true }
   responses:
     NoAutorizado:
-      description: Falta el token Bearer o no es válido.
+      description: "Sin JWT, vencido (TOKEN_VENCIDO) o inválido (NO_AUTENTICADO)."
       content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
     Prohibido:
-      description: El token es válido pero el rol no tiene permiso.
+      description: "JWT válido pero sin el permiso (SIN_PERMISO). Queda en auditoria_acceso."
       content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
     ErrorInterno:
-      description: Error no controlado (por ejemplo, SQL Server caído).
+      description: Error no controlado (por ejemplo, PostgreSQL caído). Incluye `traceId`.
       content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    Sesion:
+      description: Sesión iniciada o renovada.
+      headers:
+        Set-Cookie: { description: "ombu_refresh=…; HttpOnly; Secure; SameSite=Strict; Path=/api/auth", schema: { type: string } }
+      content: { application/json: { schema: { $ref: '#/components/schemas/SesionResponse' } } }
 
 paths:
+  /auth/login:
+    post:
+      tags: [Autenticación]
+      summary: Ingreso con email y contraseña (público)
+      description: >
+        Contraseñas con bcrypt (costo 12). Tras 5 intentos fallidos la cuenta se bloquea 15 minutos.
+        Además hay un límite de 10 pedidos por minuto por IP. Todos los intentos quedan en auditoria_acceso.
+        Un email inexistente y una contraseña incorrecta dan la misma respuesta.
+      security: []
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/LoginRequest' } } }
+      responses:
+        '200': { $ref: '#/components/responses/Sesion' }
+        '400': { description: DATOS_INCOMPLETOS }
+        '401': { description: "CREDENCIALES_INVALIDAS (también usuario inactivo)" }
+        '423': { description: CUENTA_BLOQUEADA (5 intentos fallidos; 15 minutos) }
+        '429': { description: DEMASIADOS_INTENTOS (rate limit por IP) }
+        '503': { description: SESIONES_NO_DISPONIBLES (Redis no responde) }
+  /auth/refresh:
+    post:
+      tags: [Autenticación]
+      summary: Renueva el JWT con la cookie de refresh (público, rota la cookie)
+      security: [{ cookieRefresh: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/Sesion' }
+        '401': { description: "NO_AUTENTICADO o SESION_VENCIDA (cookie ausente, usada, revocada o usuario inactivo)" }
+        '503': { description: SESIONES_NO_DISPONIBLES }
+  /auth/logout:
+    post:
+      tags: [Autenticación]
+      summary: Cierra la sesión (público, idempotente)
+      description: Revoca el refresh token de la cookie y la borra.
+      security: [{ cookieRefresh: [] }]
+      responses:
+        '204': { description: Sesión cerrada }
+  /auth/me:
+    get:
+      tags: [Autenticación]
+      summary: Usuario actual con su rol y permisos (cualquier usuario logueado)
+      responses:
+        '200': { description: "`{ ok: true, usuario }`", content: { application/json: { schema: { type: object, properties: { ok: { type: boolean }, usuario: { $ref: '#/components/schemas/UsuarioSesion' } } } } } }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+  /auth/password:
+    put:
+      tags: [Autenticación]
+      summary: Cambia la contraseña propia (cualquier usuario logueado)
+      description: Cierra todas las sesiones del usuario y devuelve una nueva.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/CambioPasswordRequest' } } }
+      responses:
+        '200': { $ref: '#/components/responses/Sesion' }
+        '400': { description: "DATOS_INCOMPLETOS, PASSWORD_ACTUAL_INCORRECTA, PASSWORD_IGUAL, PASSWORD_DEBIL o PASSWORD_LARGA" }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+
+  /usuarios:
+    get:
+      tags: [Usuarios]
+      summary: Lista de usuarios
+      x-permisos: [usuarios.gestionar]
+      responses:
+        '200': { description: "`{ ok: true, data: [Usuario] }`", content: { application/json: { schema: { type: object, properties: { ok: { type: boolean }, data: { type: array, items: { $ref: '#/components/schemas/Usuario' } } } } } } }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+    post:
+      tags: [Usuarios]
+      summary: Alta de usuario
+      x-permisos: [usuarios.gestionar]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/CrearUsuarioRequest' } } }
+      responses:
+        '201': { description: "`{ ok: true, usuario }`" }
+        '400': { description: "NOMBRE_INVALIDO, EMAIL_INVALIDO, ROL_INVALIDO, PASSWORD_DEBIL, EMPLEADO_INEXISTENTE o TERMINAL_CON_EMPLEADO" }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '409': { description: "EMAIL_EN_USO o EMPLEADO_CON_USUARIO" }
+  /usuarios/{id}:
+    patch:
+      tags: [Usuarios]
+      summary: Cambia el rol o activa/desactiva un usuario (cierra sus sesiones)
+      x-permisos: [usuarios.gestionar]
+      parameters: [{ $ref: '#/components/parameters/IdUsuario' }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/ActualizarUsuarioRequest' } } }
+      responses:
+        '200': { description: "`{ ok: true, usuario }`" }
+        '400': { description: "ID_INVALIDO, SIN_CAMBIOS, ROL_INVALIDO, ACTIVO_INVALIDO o TERMINAL_CON_EMPLEADO" }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '404': { description: USUARIO_NO_ENCONTRADO }
+        '409': { description: CAMBIO_PROPIO }
+  /usuarios/{id}/reset-password:
+    post:
+      tags: [Usuarios]
+      summary: Asigna una contraseña nueva, desbloquea y cierra las sesiones del usuario
+      x-permisos: [usuarios.gestionar]
+      parameters: [{ $ref: '#/components/parameters/IdUsuario' }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [password], properties: { password: { type: string, format: password, minLength: 8 } } } } }
+      responses:
+        '204': { description: Contraseña actualizada }
+        '400': { description: "ID_INVALIDO o PASSWORD_DEBIL" }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '404': { description: USUARIO_NO_ENCONTRADO }
+  /roles:
+    get:
+      tags: [Usuarios]
+      summary: Roles con sus permisos
+      x-permisos: [usuarios.gestionar]
+      responses:
+        '200': { description: "`{ ok: true, data: [{ id_rol, nombre, descripcion, permisos: [] }] }`" }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+
+  /tarjetas/{id}/recargas:
+    post:
+      tags: [Recargas]
+      summary: Recarga de saldo de una tarjeta (registra el empleado del usuario)
+      description: >
+        Bloquea la tarjeta (FOR UPDATE), acredita el saldo e inserta la recarga en una sola
+        transacción. El empleado sale del usuario logueado; un usuario sin empleado recibe 409.
+      x-permisos: [tarjetas.recargar]
+      parameters:
+        - { name: id, in: path, required: true, description: UID de la tarjeta, schema: { type: string } }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/RecargaRequest' } } }
+      responses:
+        '201': { description: "`{ ok: true, recarga }`", content: { application/json: { schema: { type: object, properties: { ok: { type: boolean }, recarga: { $ref: '#/components/schemas/Recarga' } } } } } }
+        '400': { description: "TARJETA_INVALIDA, MONTO_INVALIDO, MONTO_EXCEDIDO o MEDIO_PAGO_INVALIDO" }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '404': { description: TARJETA_NO_ENCONTRADA }
+        '409': { description: "USUARIO_SIN_EMPLEADO, TARJETA_INACTIVA o RECARGA_RECHAZADA" }
+        '500': { $ref: '#/components/responses/ErrorInterno' }
+
   /nfc/autenticar:
     post:
       tags: [NFC]
@@ -148,7 +394,7 @@ paths:
       description: >
         Valida la canilla (entero positivo, existente y 'Activa') y la tarjeta (existente, 'Activa',
         saldo > 0) ANTES de crear la sesión `nfc:sesion:{id_tarjeta}` en Redis.
-      security: [{ bearerAuth: [] }]
+      x-permisos: [despachos.operar]
       requestBody:
         required: true
         content: { application/json: { schema: { $ref: '#/components/schemas/TapRequest' } } }
@@ -157,7 +403,7 @@ paths:
         '400': { description: "MISSING_PARAMETERS o INVALID_TAP", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '401': { $ref: '#/components/responses/NoAutorizado' }
         '402': { description: INSUFFICIENT_FUNDS (saldo 0), content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
-        '403': { description: "CARD_INACTIVE, o rol sin permiso", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "CARD_INACTIVE, o SIN_PERMISO", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '404': { description: "CARD_NOT_FOUND o TAP_NOT_FOUND", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '409': { description: TAP_INACTIVE (canilla no 'Activa'), content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '500': { $ref: '#/components/responses/ErrorInterno' }
@@ -166,7 +412,7 @@ paths:
     get:
       tags: [NFC]
       summary: Consulta la sesión activa de una tarjeta
-      security: [{ bearerAuth: [] }]
+      x-permisos: [despachos.operar]
       parameters:
         - { name: uid, in: path, required: true, schema: { type: string } }
       responses:
@@ -178,8 +424,8 @@ paths:
   /nfc/tarjetas:
     get:
       tags: [NFC]
-      summary: Lista de tarjetas (rol admin, o terminal cuando DEMO_MODE=true)
-      security: [{ bearerAuth: [] }]
+      summary: Lista de tarjetas con titular y saldo (personal que recarga; la terminal NO la ve)
+      x-permisos: [tarjetas.recargar]
       responses:
         '200': { description: "`{ ok: true, data: [...] }`" }
         '401': { $ref: '#/components/responses/NoAutorizado' }
@@ -189,7 +435,7 @@ paths:
     get:
       tags: [NFC]
       summary: Formatos y precios vigentes de la cerveza conectada en una canilla
-      security: [{ bearerAuth: [] }]
+      x-permisos: [despachos.operar]
       parameters:
         - { name: id_canilla, in: query, required: false, schema: { type: integer, minimum: 1 } }
       responses:
@@ -209,9 +455,10 @@ paths:
       summary: Cobra y registra un despacho (idempotente, transacción indivisible)
       description: >
         Reserva la Idempotency-Key (SET NX EX 30), consume la sesión del tap (GETDEL) y ejecuta una
-        transacción: bloquea el barril (UPDLOCK, ROWLOCK), obtiene el precio vigente de la base,
-        descuenta litros, debita saldo con UPDATE condicional, inserta Despacho y EventoOutbox, y confirma.
-      security: [{ bearerAuth: [] }]
+        transacción: bloquea el barril (FOR UPDATE), obtiene el precio vigente de la base,
+        descuenta litros, debita saldo con UPDATE condicional, inserta el despacho y el evento outbox,
+        y confirma. Devuelve el enlace firmado del comprobante.
+      x-permisos: [despachos.operar]
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -223,34 +470,42 @@ paths:
         '400': { description: "MISSING_IDEMPOTENCY_KEY, MISSING_PARAMETERS o INVALID_FORMAT" }
         '401': { $ref: '#/components/responses/NoAutorizado' }
         '402': { description: INSUFFICIENT_FUNDS (saldo insuficiente al debitar) }
-        '403': { description: "SESSION_EXPIRED, SESSION_TAP_MISMATCH, SESSION_ALREADY_USED o rol sin permiso" }
+        '403': { description: "SESSION_EXPIRED, SESSION_TAP_MISMATCH, SESSION_ALREADY_USED o SIN_PERMISO" }
         '409': { description: "IDEMPOTENCY_IN_PROGRESS, NO_ACTIVE_BARREL, PRICE_NOT_FOUND o INSUFFICIENT_STOCK" }
         '500': { $ref: '#/components/responses/ErrorInterno' }
         '503': { description: "IDEMPOTENCY_UNAVAILABLE o SESSION_UNAVAILABLE (Redis no responde; no se cobra)" }
   /despachos/{id}/comprobante:
     get:
       tags: [Despachos]
-      summary: Comprobante PDF (tarjeta enmascarada, sin saldo)
+      summary: Comprobante PDF con enlace firmado (público, vence en 15 minutos)
       description: >
-        Público. La tarjeta se muestra enmascarada (******D4E5) y no se incluye el saldo.
-        Limitación conocida: no verifica titularidad del despacho (ver Mejoras diagnosticadas).
+        No pide JWT: lo protege la firma HMAC-SHA256 de `id.exp` con COMPROBANTE_SECRET (comparación
+        en tiempo constante). Sin firma, con firma alterada o vencida: 401. La tarjeta se muestra
+        enmascarada (******D4E5) y no se incluye el saldo.
+      security: []
       parameters:
-        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: id, in: path, required: true, schema: { type: string, pattern: '^\d{1,19}$' } }
+        - { name: exp, in: query, required: true, description: Vencimiento (epoch en segundos), schema: { type: integer } }
+        - { name: firma, in: query, required: true, description: HMAC-SHA256 en base64url (43 caracteres), schema: { type: string } }
       responses:
         '200': { description: PDF, content: { application/pdf: {} } }
+        '401': { description: COMPROBANTE_ENLACE_INVALIDO (sin firma, alterada o vencida) }
         '404': { description: Despacho no encontrado }
         '500': { description: Error al generar el PDF }
   /canillas:
     get:
       tags: [Canillas]
-      summary: Muro de canillas (público) con el barril conectado
+      summary: Muro de canillas con el barril conectado
+      x-permisos: [stock.ver, despachos.operar]
       responses:
         '200': { description: Lista de canillas, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Canilla' } } } } }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
         '500': { description: Error interno, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorSimple' } } } }
     post:
       tags: [Canillas]
-      summary: Alta de canilla (admin)
-      security: [{ bearerAuth: [] }]
+      summary: Alta de canilla
+      x-permisos: [barriles.operar]
       responses:
         '201': { description: Creada }
         '400': { description: Campos faltantes o inválidos }
@@ -262,15 +517,18 @@ paths:
       - { name: id, in: path, required: true, schema: { type: integer } }
     get:
       tags: [Canillas]
-      summary: Detalle de canilla (público)
+      summary: Detalle de canilla
+      x-permisos: [stock.ver, despachos.operar]
       responses:
         '200': { description: Canilla }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
         '404': { description: Canilla no encontrada }
         '500': { description: Error interno }
     put:
       tags: [Canillas]
-      summary: Modificación de canilla (admin)
-      security: [{ bearerAuth: [] }]
+      summary: Modificación de canilla
+      x-permisos: [barriles.operar]
       responses:
         '200': { description: Actualizada }
         '400': { description: Campos faltantes o inválidos }
@@ -280,8 +538,8 @@ paths:
         '500': { description: Error interno }
     delete:
       tags: [Canillas]
-      summary: Baja lógica de canilla (admin)
-      security: [{ bearerAuth: [] }]
+      summary: Baja lógica de canilla
+      x-permisos: [barriles.operar]
       responses:
         '200': { description: Desactivada }
         '401': { $ref: '#/components/responses/NoAutorizado' }
@@ -291,8 +549,8 @@ paths:
   /barriles:
     get:
       tags: [Barriles]
-      summary: Barriles no retirados (admin)
-      security: [{ bearerAuth: [] }]
+      summary: Barriles no retirados
+      x-permisos: [stock.ver]
       responses:
         '200': { description: Lista de barriles }
         '401': { $ref: '#/components/responses/NoAutorizado' }
@@ -301,24 +559,25 @@ paths:
   /barriles/conectar:
     post:
       tags: [Barriles]
-      summary: Conecta un barril a una canilla (admin, transacción SERIALIZABLE)
-      security: [{ bearerAuth: [] }]
+      summary: Conecta un barril a una canilla (Admin y Encargado; el Cajero NO opera barriles)
+      description: Bloquea la canilla (FOR UPDATE) y registra como responsable al empleado del usuario logueado.
+      x-permisos: [barriles.operar]
       requestBody:
         required: true
         content: { application/json: { schema: { $ref: '#/components/schemas/ConectarBarrilRequest' } } }
       responses:
         '200': { description: Barril conectado; invalida la caché stock:muro:resumen }
-        '400': { description: "Faltan campos, o la canilla ya tiene un barril conectado" }
+        '400': { description: Faltan campos }
         '401': { $ref: '#/components/responses/NoAutorizado' }
         '403': { $ref: '#/components/responses/Prohibido' }
         '404': { description: Barril no encontrado o 'Retirado' }
-        '409': { description: "El barril ya está conectado en otra canilla, o está 'Agotado'" }
+        '409': { description: "La canilla ya tiene un barril, el barril está en otra canilla o 'Agotado', o USUARIO_SIN_EMPLEADO" }
         '500': { description: Error interno }
   /barriles/{id}:
     delete:
       tags: [Barriles]
-      summary: Retira un barril (baja lógica, admin)
-      security: [{ bearerAuth: [] }]
+      summary: Retira un barril (baja lógica)
+      x-permisos: [stock.ajustar]
       parameters:
         - { name: id, in: path, required: true, schema: { type: integer } }
       responses:
@@ -331,9 +590,9 @@ paths:
   /stock/resumen:
     get:
       tags: [Stock]
-      summary: Resumen de stock por canilla (admin), con caché Redis de 60 s
-      description: "`origen` indica `cache` o `sql-server`; si Redis falla se consulta SQL directamente."
-      security: [{ bearerAuth: [] }]
+      summary: Resumen de stock por canilla, con caché Redis de 60 s
+      description: "`origen` indica `redis-cache` o `sql-server` (nombre histórico: la consulta va a PostgreSQL)."
+      x-permisos: [stock.ver]
       responses:
         '200': { description: "`{ origen, data: [...] }`" }
         '401': { $ref: '#/components/responses/NoAutorizado' }
@@ -342,7 +601,8 @@ paths:
   /health:
     get:
       tags: [Salud]
-      summary: Verificación activa de SQL Server, Redis y RabbitMQ
+      summary: Verificación activa de PostgreSQL, Redis y RabbitMQ (público)
+      security: []
       responses:
-        '200': { description: "`{ ok: true, servicios: { sqlserver: ok, redis: ok, rabbitmq: ok } }`" }
+        '200': { description: "`{ ok: true, servicios: { postgres: ok, redis: ok, rabbitmq: ok } }`" }
         '503': { description: "Alguna dependencia caída: `{ ok: false, servicios: {...: caido} }`" }
