@@ -3,6 +3,7 @@ require('dotenv').config({ path: path.resolve(__dirname, '../.env') });
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
+const cookieParser = require('cookie-parser');
 const amqp = require('amqplib');
 const Redis = require('ioredis');
 const { ping: pingBaseDeDatos } = require('./config/db');
@@ -13,25 +14,34 @@ const nfcRoutes = require('./routes/nfcRoutes');
 const despachoRoutes = require('./routes/despachoRoutes');
 const barrilRoutes = require('./routes/barrilRoutes');
 const stockRoutes = require('./routes/stockRoutes');
+const authRoutes = require('./routes/authRoutes');
+const usuarioRoutes = require('./routes/usuarioRoutes');
+const tarjetaRoutes = require('./routes/tarjetaRoutes');
 const { iniciarOutboxPublisher } = require('./workers/outboxPublisher');
 
-const { requireRole } = require('./middleware/auth');
+const { protegerApi, autorizar } = require('./middleware/auth');
+const { listarRoles } = require('./controllers/usuarioController');
+const { validarConfiguracionSeguridad, origenesPermitidos } = require('./config/seguridad');
 
 const app = express();
 
-// Middlewares globales
-const allowedOrigin = process.env.CLIENT_ORIGIN || 'http://localhost:5500';
+// Detrás de un proxy (Caddy en el despliegue) req.ip sale de X-Forwarded-For solo si TRUST_PROXY lo indica.
+// Se usa para el límite de pedidos del login y la auditoría.
+if (process.env.TRUST_PROXY) {
+    const valor = process.env.TRUST_PROXY;
+    app.set('trust proxy', /^\d+$/.test(valor) ? Number(valor) : valor);
+}
+
+// CORS: solo los orígenes de CLIENT_ORIGIN (separados por coma), con cookies (credentials).
+// Un origen no listado no recibe cabeceras CORS y el navegador bloquea la respuesta.
+// Sin cabecera Origin (curl, mismo origen) no aplica CORS.
+const ORIGENES_PERMITIDOS = origenesPermitidos();
 app.use(cors({
-    origin: (origin, callback) => {
-        // Permitir peticiones sin origen (curl, server-to-server) o si coincide con el origen permitido
-        if (!origin || origin === allowedOrigin || origin === 'http://localhost:3000' || origin === 'http://127.0.0.1:5500' || origin === 'http://localhost:5500') {
-            return callback(null, true);
-        }
-        return callback(null, true); // Permisivo en desarrollo local, configurable en CLIENT_ORIGIN
-    },
+    origin: (origin, callback) => callback(null, !origin || ORIGENES_PERMITIDOS.includes(origin)),
     credentials: true
 }));
-app.use(express.json());
+app.use(express.json({ limit: '100kb' }));
+app.use(cookieParser());
 
 // Cabeceras de seguridad globales (Anti-sniffing y Anti-clickjacking)
 app.use((req, res, next) => {
@@ -135,22 +145,37 @@ app.get('/api/health', async (req, res) => {
     });
 });
 
+// Seguridad: todo /api exige JWT salvo la lista explícita RUTAS_PUBLICAS (middleware/auth.js).
+// Cada ruta exige además su permiso con autorizar(...).
+app.use('/api', protegerApi);
+
+app.use('/api/auth', authRoutes);
+app.use('/api/usuarios', usuarioRoutes);
+app.get('/api/roles', autorizar('usuarios.gestionar'), listarRoles);
+app.use('/api/tarjetas', tarjetaRoutes);
+
 // Enrutamiento de entidades del sistema
-// Las lecturas GET son públicas, las mutaciones se protegen en canillaRoutes
 app.use('/api/canillas', canillaRoutes);
-app.use('/api/v1/canillas', canillaRoutes);
 
 // Módulo AE2: Lecturas NFC y Despachos (Lucrecia Sabrina Mencia)
 app.use('/api/nfc', nfcRoutes);
 app.use('/api/despachos', despachoRoutes);
 
 // Módulo AE2: Barriles y Control de Stock (Luciano Chesani) - Rutas protegidas para administración
-app.use('/api/barriles', requireRole('admin'), barrilRoutes);
-app.use('/api/stock', requireRole('admin'), stockRoutes);
+app.use('/api/barriles', barrilRoutes);
+app.use('/api/stock', stockRoutes);
 
 // F-18 & F-21: Exportar 'app' limpio para pruebas automatizadas (supertest)
 // El consumidor de RabbitMQ fue desacoplado a su propio proceso worker (workers/stockConsumer.js)
 if (require.main === module) {
+    // Sin JWT_SECRET / COMPROBANTE_SECRET válidos la API no arranca.
+    try {
+        validarConfiguracionSeguridad();
+    } catch (error) {
+        console.error(`❌ ${error.message}`);
+        console.error('Definilas en el .env (los nombres están en .env.example). La API no arranca.');
+        process.exit(1);
+    }
     const PORT = process.env.PORT || 3000;
     app.listen(PORT, () => {
         console.log(`====================================================`);
@@ -159,6 +184,7 @@ if (require.main === module) {
         console.log(`🍻 Endpoints Despachos: POST /api/despachos`);
         console.log(`📄 Comprobante PDF:     GET  /api/despachos/:id/comprobante`);
         console.log(`📦 Endpoints Barriles:  GET/POST/DELETE /api/barriles`);
+        console.log(`🔐 Autenticación:      POST /api/auth/login | refresh | logout`);
         console.log(`❤️  Health Check:        GET  /api/health`);
         console.log(`====================================================`);
     });

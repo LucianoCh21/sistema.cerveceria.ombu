@@ -54,7 +54,7 @@ test.beforeEach(() => {
 test('conectar barril: invalida stock:muro:resumen después del commit', async () => {
     // Arrange: lock de la canilla, canilla libre, barril sin canilla (no 'Conectado' ni 'Agotado') y UPDATE que afecta 1 fila
     estado.resultados = [{ rows: [{ id_canilla: 8 }] }, { rows: [] }, { rows: [{ estado: 'Retirado', id_canilla: null }] }, { rows: [], rowCount: 1 }];
-    const req = { body: { id_barril: 2, id_canilla: 8, id_empleado_conexion: 1 } };
+    const req = { body: { id_barril: 2, id_canilla: 8 }, usuario: { id: 1, id_empleado: 1 } };
     const res = fakeRes();
     // Act
     await conectarBarril(req, res);
@@ -68,7 +68,7 @@ test('conectar barril: si la canilla está ocupada responde 409 y no toca la cac
     estado.resultados = [{ rows: [{ id_canilla: 1 }] }, { rows: [{ id_barril: 1 }] }];
     const res = fakeRes();
     // Act
-    await conectarBarril({ body: { id_barril: 2, id_canilla: 1, id_empleado_conexion: 1 } }, res);
+    await conectarBarril({ body: { id_barril: 2, id_canilla: 1 }, usuario: { id: 1, id_empleado: 1 } }, res);
     // Assert: 409 (conflicto), antes 400
     assert.equal(res.statusCode, 409);
     assert.deepEqual(estado.eventos, ['rollback']);

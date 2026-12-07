@@ -1,52 +1,63 @@
 /**
- * Middleware de Control de Acceso basado en Roles (RBAC)
- * Soporta roles mínimos: 'terminal' (lector/kiosco NFC) y 'admin' (personal y stock)
- * Para el alcance académico, utiliza tokens preconfigurados vía cabecera Authorization: Bearer <token>.
+ * Middlewares de seguridad.
+ *  - autenticar: exige un JWT de acceso válido (Authorization: Bearer <token>) → 401.
+ *  - autorizar(...permisos): exige AL MENOS UNO de los permisos → 403 (y se audita).
+ *  - protegerApi: aplica `autenticar` a todo /api salvo la lista explícita de rutas públicas.
  */
+const { verificarAccessToken } = require('../services/authService');
+const { registrarAcceso } = require('../repositories/auditoriaRepo');
 
-const getTokens = () => {
-    const adminToken = process.env.ADMIN_TOKEN || 'admin-secret-token-ombu';
-    const terminalToken = process.env.TERMINAL_TOKEN || 'terminal-secret-token-ombu';
+/**
+ * Rutas públicas (sin JWT). Cualquier ruta nueva queda protegida por defecto.
+ * - health: monitoreo.
+ * - login/refresh/logout: refresh y logout usan la cookie httpOnly, no el JWT.
+ * - comprobante: lo protege una firma HMAC con vencimiento (ver services/comprobanteFirma.js).
+ */
+const RUTAS_PUBLICAS = [
+    { metodo: 'GET', ruta: /^\/api\/health\/?$/ },
+    { metodo: 'POST', ruta: /^\/api\/auth\/(login|refresh|logout)\/?$/ },
+    { metodo: 'GET', ruta: /^\/api\/despachos\/[^/]+\/comprobante\/?$/ }
+];
 
-    return {
-        [adminToken]: 'admin',
-        [terminalToken]: 'terminal'
-    };
+const esRutaPublica = (req) => {
+    const ruta = req.originalUrl.split('?')[0];
+    const metodo = req.method === 'HEAD' ? 'GET' : req.method;
+    return req.method === 'OPTIONS' || RUTAS_PUBLICAS.some((p) => p.metodo === metodo && p.ruta.test(ruta));
 };
 
-const requireRole = (...roles) => (req, res, next) => {
-    // Si no se especificaron roles permitidos, continuar
-    if (!roles || roles.length === 0) {
+const responderError = (res, status, codigo, mensaje) => res.status(status).json({ ok: false, error: mensaje, codigo });
+
+const autenticar = (req, res, next) => {
+    const cabecera = req.headers.authorization || '';
+    const coincide = /^Bearer\s+(\S+)$/i.exec(cabecera.trim());
+    if (!coincide) {
+        return responderError(res, 401, 'NO_AUTENTICADO', 'Tenés que iniciar sesión.');
+    }
+    try {
+        req.usuario = verificarAccessToken(coincide[1]);
+        return next();
+    } catch (err) {
+        return responderError(res, err.status || 401, err.codigo || 'NO_AUTENTICADO', err.message);
+    }
+};
+
+const autorizar = (...permisos) => async (req, res, next) => {
+    if (!req.usuario) {
+        return responderError(res, 401, 'NO_AUTENTICADO', 'Tenés que iniciar sesión.');
+    }
+    if (permisos.some((p) => req.usuario.permisos.includes(p))) {
         return next();
     }
-
-    const authHeader = req.headers.authorization || req.headers['x-api-key'] || '';
-    const token = authHeader.replace(/^Bearer\s+/i, '').trim();
-
-    const TOKENS = getTokens();
-    const rol = TOKENS[token];
-
-    if (!token || !rol) {
-        return res.status(401).json({
-            ok: false,
-            error: 'Acceso no autorizado. Se requiere token Bearer válido.',
-            codigo: 'UNAUTHORIZED'
-        });
-    }
-
-    if (!roles.includes(rol)) {
-        return res.status(403).json({
-            ok: false,
-            error: 'No tenés permisos suficientes para realizar esta acción.',
-            codigo: 'FORBIDDEN'
-        });
-    }
-
-    req.user = { rol, token };
-    req.rol = rol;
-    next();
+    await registrarAcceso({
+        idUsuario: req.usuario.id,
+        accion: `sin_permiso:${permisos.join('|')}`,
+        recurso: `${req.method} ${req.originalUrl.split('?')[0]}`,
+        ip: req.ip,
+        resultado: '403'
+    });
+    return responderError(res, 403, 'SIN_PERMISO', 'No tenés permiso para realizar esta acción.');
 };
 
-module.exports = {
-    requireRole
-};
+const protegerApi = (req, res, next) => (esRutaPublica(req) ? next() : autenticar(req, res, next));
+
+module.exports = { autenticar, autorizar, protegerApi, esRutaPublica, RUTAS_PUBLICAS };
