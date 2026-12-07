@@ -1,14 +1,11 @@
-const { getConnection, sql } = require('../config/db');
+const { query } = require('../config/db');
 
 /**
- * Repositorio de Tarjetas NFC (OmbuDB)
+ * Repositorio de Tarjetas NFC (OmbuDB, PostgreSQL)
  */
 class TarjetaRepository {
     async findById(idTarjeta) {
-        const pool = await getConnection();
-        const result = await pool.request()
-            .input('id_tarjeta', sql.VarChar(32), idTarjeta)
-            .query(`
+        const result = await query(`
                 SELECT 
                     t.id_tarjeta,
                     t.saldo_actual,
@@ -16,16 +13,15 @@ class TarjetaRepository {
                     c.id_cliente,
                     c.nombre,
                     c.apellido
-                FROM TarjetaNFC t
-                LEFT JOIN Cliente c ON t.id_cliente = c.id_cliente
-                WHERE t.id_tarjeta = @id_tarjeta
-            `);
-        return result.recordset[0] || null;
+                FROM tarjetanfc t
+                LEFT JOIN cliente c ON t.id_cliente = c.id_cliente
+                WHERE t.id_tarjeta = $1
+            `, [idTarjeta]);
+        return result.rows[0] || null;
     }
 
     async findAll() {
-        const pool = await getConnection();
-        const result = await pool.request().query(`
+        const result = await query(`
             SELECT 
                 t.id_tarjeta AS uid,
                 t.id_tarjeta,
@@ -42,25 +38,23 @@ class TarjetaRepository {
                     WHEN t.id_cliente IS NULL THEN 'Anónima'
                     ELSE 'Nominada'
                 END AS tipo
-            FROM TarjetaNFC t
-            LEFT JOIN Cliente c ON t.id_cliente = c.id_cliente
-            ORDER BY t.id_cliente DESC, t.id_tarjeta ASC
+            FROM tarjetanfc t
+            LEFT JOIN cliente c ON t.id_cliente = c.id_cliente
+            -- NULLS LAST: en SQL Server los NULL van al final en un DESC; en PostgreSQL, al principio.
+            ORDER BY t.id_cliente DESC NULLS LAST, t.id_tarjeta ASC
         `);
-        return result.recordset;
+        return result.rows;
     }
 
-    async debitarSaldo(transaction, idTarjeta, monto) {
-        const request = new sql.Request(transaction);
-        const result = await request
-            .input('id_tarjeta', sql.VarChar(32), idTarjeta)
-            .input('monto', sql.Decimal(10, 2), monto)
-            .query(`
-                UPDATE TarjetaNFC 
-                SET saldo_actual = saldo_actual - @monto
-                OUTPUT inserted.id_tarjeta, inserted.saldo_actual, inserted.id_cliente
-                WHERE id_tarjeta = @id_tarjeta AND saldo_actual >= @monto AND estado = 'Activa'
-            `);
-        return result.recordset[0] || null;
+    async debitarSaldo(client, idTarjeta, monto) {
+        // Débito condicional en una sola sentencia: si no alcanza el saldo no actualiza nada.
+        const result = await client.query(`
+            UPDATE tarjetanfc
+            SET saldo_actual = saldo_actual - $2
+            WHERE id_tarjeta = $1 AND saldo_actual >= $2 AND estado = 'Activa'
+            RETURNING id_tarjeta, saldo_actual, id_cliente
+        `, [idTarjeta, monto]);
+        return result.rows[0] || null;
     }
 }
 

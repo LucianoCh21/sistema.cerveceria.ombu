@@ -30,12 +30,12 @@ install('../config/redis', {
     }
 });
 install('../config/db', {
-    getConnection: async () => ({}),
-    sql: { Transaction: class {
-        async begin() {}
-        async commit() { estado.commits++; }
-        async rollback() {}
-    } }
+    // Igual que el real: COMMIT solo si fn termina sin lanzar.
+    withTransaction: async (fn) => {
+        const r = await fn({});
+        estado.commits++;
+        return r;
+    }
 });
 install('../repositories/tarjetaRepo', {
     debitarSaldo: async (tx, idTarjeta, monto) => {
@@ -52,6 +52,7 @@ install('../repositories/despachoRepo', {
         return { id_barril: 1, id_cerveza: 1, litros_restantes: 40, nombre_cerveza: 'IPA' };
     },
     getPrecioYFormatoVigente: async () => ({ nombre: 'Media Pinta', mililitros: 250, precio: 1950 }),
+    marcarContextoStockDespacho: async () => {},
     descontarLitrosBarril: async () => {},
     insertarDespacho: async () => ({ id_despacho: ++estado.ultimoId, fecha_hora: new Date('2026-11-09T18:00:00.000Z') }),
     insertarOutbox: async () => {}
