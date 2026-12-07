@@ -1,25 +1,29 @@
 version: '3.8'
 
 services:
-  sqlserver:
-    image: mcr.microsoft.com/mssql/server:2022-latest
-    container_name: sqlserver
-    restart: always
-    environment:
-      - ACCEPT_EULA=Y
-      - MSSQL_SA_PASSWORD=${DB_PASSWORD:-TuPassword123!}
-      - MSSQL_PID=Developer
-    ports:
-      - "${DB_PORT:-1434}:1433"
-    volumes:
-      - mssql_data:/var/opt/mssql
-    networks:
-      - ombu-network
-    deploy:
-      resources:
-        limits:
-          cpus: '2.0'
-          memory: 2048M
+  # SQL Server: reemplazado por PostgreSQL (servicio "postgres", etapa 2 de la
+  # migración). Queda comentado como referencia; ni la API ni el worker lo usan.
+  # OJO: docker-compose.deploy.yml todavía lo sobreescribe; el despliegue se
+  # adapta en la etapa de despliegue (la base de producción será Supabase).
+  # sqlserver:
+  #   image: mcr.microsoft.com/mssql/server:2022-latest
+  #   container_name: sqlserver
+  #   restart: always
+  #   environment:
+  #     - ACCEPT_EULA=Y
+  #     - MSSQL_SA_PASSWORD=${DB_PASSWORD:-TuPassword123!}
+  #     - MSSQL_PID=Developer
+  #   ports:
+  #     - "${DB_PORT:-1434}:1433"
+  #   volumes:
+  #     - mssql_data:/var/opt/mssql
+  #   networks:
+  #     - ombu-network
+  #   deploy:
+  #     resources:
+  #       limits:
+  #         cpus: '2.0'
+  #         memory: 2048M
 
   redis:
     image: redis:7-alpine
@@ -68,21 +72,24 @@ services:
     command: ["node", "index.js"]
     environment:
       - PORT=3000
-      - DB_SERVER=sqlserver
-      - DB_PORT=1433
-      - DB_USER=sa
-      - DB_PASSWORD=${DB_PASSWORD:-TuPassword123!}
-      - DB_DATABASE=OmbuDB
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-ombu}:${POSTGRES_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-ombudb}
+      - DATABASE_SSL=false
       - REDIS_HOST=redis
       - REDIS_PORT=6379
       - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672
       - CLIENT_ORIGIN=http://localhost:${CLIENT_PORT:-8080}
     ports:
       - "${PORT:-3000}:3000"
+    volumes:
+      # Migraciones para `node init-db.js` (no destructivo; ver server/db/migraciones.js)
+      - ./db/postgres:/db/postgres:ro
     depends_on:
-      - sqlserver
-      - redis
-      - rabbitmq
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      rabbitmq:
+        condition: service_started
     networks:
       - ombu-network
     deploy:
@@ -100,18 +107,18 @@ services:
     restart: always
     command: ["node", "workers/stockConsumer.js"]
     environment:
-      - DB_SERVER=sqlserver
-      - DB_PORT=1433
-      - DB_USER=sa
-      - DB_PASSWORD=${DB_PASSWORD:-TuPassword123!}
-      - DB_DATABASE=OmbuDB
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-ombu}:${POSTGRES_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-ombudb}
+      - DATABASE_SSL=false
       - REDIS_HOST=redis
       - REDIS_PORT=6379
       - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672
     depends_on:
-      - sqlserver
-      - redis
-      - rabbitmq
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      rabbitmq:
+        condition: service_started
     networks:
       - ombu-network
     deploy:
@@ -139,16 +146,13 @@ services:
           cpus: '0.5'
           memory: 128M
 
-  # Etapa 1 de la migración a PostgreSQL (después Supabase). Convive con
-  # sqlserver mientras dura la migración. Perfil "postgres": no arranca con
-  # un `docker compose up` común ni en el despliegue; se levanta con
-  #   docker compose up -d postgres
+  # Base de datos de la API y el worker (PostgreSQL; en producción, Supabase).
   # Usuario, contraseña y base salen de .env (POSTGRES_USER/PASSWORD/DB).
+  # La primera vez, cargar el esquema con: docker compose exec api node init-db.js
   postgres:
     image: postgres:16
     container_name: ombu-postgres
     restart: unless-stopped
-    profiles: ["postgres"]
     environment:
       - POSTGRES_USER=${POSTGRES_USER:-ombu}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-}
@@ -174,7 +178,7 @@ services:
           memory: 512M
 
 volumes:
-  mssql_data:
+  mssql_data:   # de SQL Server (servicio comentado); se conserva para no perder datos viejos
   redis_data:
   rabbitmq_data:
   postgres_data:
