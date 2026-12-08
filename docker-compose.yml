@@ -139,10 +139,45 @@ services:
           cpus: '0.5'
           memory: 128M
 
+  # Etapa 1 de la migración a PostgreSQL (después Supabase). Convive con
+  # sqlserver mientras dura la migración. Perfil "postgres": no arranca con
+  # un `docker compose up` común ni en el despliegue; se levanta con
+  #   docker compose up -d postgres
+  # Usuario, contraseña y base salen de .env (POSTGRES_USER/PASSWORD/DB).
+  postgres:
+    image: postgres:16
+    container_name: ombu-postgres
+    restart: unless-stopped
+    profiles: ["postgres"]
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-ombu}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-}
+      - POSTGRES_DB=${POSTGRES_DB:-ombudb}
+      - TZ=America/Argentina/Buenos_Aires
+      - PGTZ=America/Argentina/Buenos_Aires
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-15432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./db/postgres:/migraciones:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks:
+      - ombu-network
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 512M
+
 volumes:
   mssql_data:
   redis_data:
   rabbitmq_data:
+  postgres_data:
 
 networks:
   ombu-network:

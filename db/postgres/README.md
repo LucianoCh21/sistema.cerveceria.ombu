@@ -1,0 +1,114 @@
+# Migraciones PostgreSQL · Cervecería Ombú
+
+Etapa 1 de la migración de SQL Server a PostgreSQL (después Supabase). Se corren en orden: `001` → `002` → `003` → `004` → `005` → `090`. Son scripts de texto plano, numerados y **re-ejecutables**: correrlos dos veces seguidas no falla ni duplica filas.
+
+| Orden | Script | Qué hace |
+|---|---|---|
+| 1 | `001_esquema.sql` | Las 13 tablas del sistema (traducción de `server/db/schema.sql`) más `despachoprocesadostock` (antes la creaba el worker). PK, FK, CHECK, UNIQUE e índices parciales. |
+| 2 | `002_stock.sql` | Módulo de stock de Luciano: estados nuevos de barril, `cerveza.stock_minimo_litros`, `recepcionbarriles`, `detallerecepcionbarril`, `movimientostockbarril`, vista `vw_stock_cervezas`, funciones `sp_cambiar_barril_canilla` y `sp_ajustar_litros_barril`, y triggers de auditoría. |
+| 3 | `003_seguridad.sql` | `usuario`, `rol`, `permiso`, `rol_permiso` y `auditoria_acceso`. Carga los roles y permisos. **No crea usuarios ni contraseñas.** |
+| 4 | `004_datos.sql` | Datos de demo: los de `schema.sql` (incluye 2504 despachos y 300 recargas históricos) más los barriles de prueba del módulo de stock. |
+| 5 | `005_search_path.sql` | Fija `search_path = public, pg_temp` en las 6 funciones (corrige el aviso "Function Search Path Mutable" de Supabase). Si se agrega una función, sumarla acá. |
+| 6 | `090_rls.sql` | RLS en todas las tablas, con la política `backend_ombu` para `ombu_app`. Hay que volver a correrlo **cada vez que se agrega una tabla**. |
+| — | `verificaciones.sql` | Pruebas (no modifica datos). Ver más abajo. |
+
+## Cómo correrlos con `psql`
+
+```bash
+export PGURL="postgresql://USUARIO@HOST:PUERTO/BASE"   # la contraseña, en ~/.pgpass o PGPASSWORD
+for f in 001_esquema 002_stock 003_seguridad 004_datos 005_search_path 090_rls; do
+  psql "$PGURL" -X -v ON_ERROR_STOP=1 -f "db/postgres/$f.sql" || break
+done
+psql "$PGURL" -X -v ON_ERROR_STOP=1 -f db/postgres/verificaciones.sql
+```
+
+- `-v ON_ERROR_STOP=1` hace que `psql` se detenga ante el primer error. Sin esta opción sigue de largo y deja la base a medias.
+- Correr los scripts **como dueño de las tablas**: el usuario `postgres` en Supabase o el de `POSTGRES_USER` en local.
+- **En Supabase**, antes de `090_rls.sql` hay que crear el rol del backend con su contraseña (paso 1 de la guía RLS):
+  `CREATE ROLE ombu_app LOGIN PASSWORD '...';`. Si no existe, `090_rls.sql` lo crea **sin login**: sirve para probar en local, pero el backend no podría conectarse con él.
+
+## En local, con Docker
+
+El servicio `postgres` de `docker-compose.yml` tiene el perfil `postgres`, así que no arranca con un `docker compose up` común ni en el despliegue. Toma usuario, contraseña y base del `.env` de la raíz (`POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` y `POSTGRES_PORT`; los nombres están en `.env.example`). Esta carpeta se monta en el contenedor como `/migraciones`.
+
+```bash
+docker compose up -d postgres
+for f in 001_esquema 002_stock 003_seguridad 004_datos 005_search_path 090_rls; do
+  docker exec -i ombu-postgres sh -c 'psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -f /migraciones/'"$f"'.sql' || break
+done
+docker exec -i ombu-postgres sh -c 'psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f /migraciones/verificaciones.sql'
+```
+
+Queda publicado solo en `127.0.0.1:15432`.
+
+## Decisiones de la traducción
+
+- **Nombres sin comillas:** quedan en minúscula (`barril`, `tarjetanfc`, `eventooutbox`), así una consulta como `SELECT * FROM Barril` sigue funcionando.
+- **Tipos:**
+
+  | SQL Server | PostgreSQL |
+  |---|---|
+  | `IDENTITY` | `GENERATED ALWAYS AS IDENTITY` |
+  | `DATETIME` / `DATETIME2` | `timestamptz` |
+  | `DECIMAL` | `numeric` |
+  | `VARCHAR(MAX)` / `NVARCHAR` | `text` / `varchar` |
+
+  `eventooutbox.payload` queda como `text` para no cambiar lo que escribe la API.
+- **Índices filtrados → índices parciales:**
+  - `uq_barril_canilla_conectado`: una canilla, un barril conectado.
+  - `uq_preciocerveza_vigenteactual`: un precio vigente por cerveza y formato.
+  - `ix_outbox_pendientes` y `ux_movimientostockbarril_despacho`.
+- **Ids fijos:** los datos de demo se cargan con `OVERRIDING SYSTEM VALUE`. Al final se ajusta cada identity para que siga después del mayor id.
+- **Zona horaria:** las fechas de la semilla, que no tenían zona, se interpretan como hora de Argentina.
+- **Equivalencias de T-SQL en el módulo de stock:**
+
+  | T-SQL | PostgreSQL |
+  |---|---|
+  | `SESSION_CONTEXT` | `set_config('ombu.stock_<clave>', valor, true)` / `current_setting('ombu.stock_<clave>', true)` (helpers `fn_stock_ctx_set` y `fn_stock_ctx`) |
+  | `WITH (UPDLOCK, HOLDLOCK)` | `SELECT … FOR UPDATE` |
+  | `THROW 501xx, 'mensaje'` | `RAISE EXCEPTION 'mensaje' USING ERRCODE = 'OM1xx'`, con el mismo número y el mismo mensaje |
+
+  Claves de contexto: `tipo`, `empleado`, `canilla`, `despacho`, `recepcion` y `motivo`.
+- **Vista con `security_invoker`:** `vw_stock_cervezas` respeta el RLS de quien la consulta. Sin eso, Supabase la marca como "security definer view".
+
+### Códigos de error propios
+
+| Código | Función | Motivo |
+|---|---|---|
+| `OM101` | trigger de recepción | barril no apto para recibir (no está en depósito, no está completo o es de otro proveedor) |
+| `OM110` | `sp_ajustar_litros_barril` | el empleado no existe o no está habilitado (debe ser Encargado o Reposición) |
+| `OM111` | `sp_ajustar_litros_barril` | falta el motivo |
+| `OM112` | `sp_ajustar_litros_barril` | el barril no existe |
+| `OM113` | `sp_ajustar_litros_barril` | el barril está conectado |
+| `OM114` | `sp_ajustar_litros_barril` | litros fuera de rango |
+| `OM115` | `sp_ajustar_litros_barril` | estado inválido |
+| `OM116` | `sp_ajustar_litros_barril` | un barril en 0 L debe quedar Vacío o Agotado |
+| `OM117` | `sp_ajustar_litros_barril` | un barril Vacío o Agotado no puede tener litros |
+| `OM118` | `sp_ajustar_litros_barril` | volver a En depósito exige que no tenga datos de conexión |
+| `OM119` | `sp_ajustar_litros_barril` | el ajuste no produce ningún cambio |
+| `OM120` | `sp_cambiar_barril_canilla` | la canilla no existe |
+| `OM121` | `sp_cambiar_barril_canilla` | la canilla no está Activa ni Sin Stock |
+| `OM122` | `sp_cambiar_barril_canilla` | el empleado no está habilitado |
+| `OM123` | `sp_cambiar_barril_canilla` | falta el motivo |
+| `OM124` | `sp_cambiar_barril_canilla` | el barril nuevo no existe |
+| `OM125` | `sp_cambiar_barril_canilla` | el barril nuevo ya es el conectado |
+| `OM126` | `sp_cambiar_barril_canilla` | el barril nuevo no está En depósito o no tiene litros |
+| `OM127` | `sp_cambiar_barril_canilla` | el barril nuevo no tiene recepción registrada |
+| `OM128` | `sp_cambiar_barril_canilla` | no se pudo desconectar el barril anterior |
+| `OM129` | `sp_cambiar_barril_canilla` | no se pudo conectar el barril nuevo |
+| `OM140` | `004_datos.sql` | no hay empleado habilitado para cargar el stock de prueba |
+
+## Verificaciones (`verificaciones.sql`)
+
+- **Guía del módulo de stock, secciones 7.1 a 7.7:**
+  - Resumen de stock, barriles conectados y barriles en depósito.
+  - Recepción nueva: el trigger registra el movimiento, y una recepción inválida se rechaza con `OM101`.
+  - Historial de movimientos.
+  - Controles que deben devolver 0 filas, más dos controles del script original.
+- **Sección 8, demo del cambio de barril en la canilla 1:** el anterior queda Retirado con su remanente, el nuevo queda Conectado, y se registran los movimientos `Desconexion` y `Conexion` con empleado y canilla. También muestra los errores de negocio con su SQLSTATE.
+- **RLS:**
+  - Todas las tablas con RLS y su política.
+  - Con el rol `anon`, error de permiso en una tabla, en la vista y en una función.
+  - Con `ombu_app` se ven filas y se puede operar el stock.
+- Lo que modifica datos (7.4 y la sección 8) va en `BEGIN … ROLLBACK`, así que el archivo no cambia la base.
+- **Concurrencia:** necesita dos sesiones. Al final del archivo están los pasos comentados para hacerla a mano.
