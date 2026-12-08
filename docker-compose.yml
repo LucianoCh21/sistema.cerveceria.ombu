@@ -3,8 +3,8 @@ version: '3.8'
 services:
   # SQL Server: reemplazado por PostgreSQL (servicio "postgres", etapa 2 de la
   # migración). Queda comentado como referencia; ni la API ni el worker lo usan.
-  # OJO: docker-compose.deploy.yml todavía lo sobreescribe; el despliegue se
-  # adapta en la etapa de despliegue (la base de producción será Supabase).
+  # El despliegue usa docker-compose.deploy.yml, que es autónomo (no se combina
+  # con este archivo) y se conecta a Supabase.
   # sqlserver:
   #   image: mcr.microsoft.com/mssql/server:2022-latest
   #   container_name: sqlserver
