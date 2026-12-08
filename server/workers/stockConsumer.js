@@ -100,6 +100,12 @@ const iniciarConsumidor = async () => {
                             FROM barril b
                             WHERE c.id_canilla = b.id_canilla
                               AND b.id_barril = $1 AND b.estado = 'Agotado'
+                              -- Si ya se conectó otro barril en la canilla (cambio de barril antes de
+                              -- que llegue este evento), la canilla sigue Activa.
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM barril otro
+                                  WHERE otro.id_canilla = c.id_canilla AND otro.estado = 'Conectado'
+                              )
                         `, [idBarril]);
                     }
 
@@ -115,7 +121,7 @@ const iniciarConsumidor = async () => {
                 }
 
                 // 4. Invalidar caché caliente en Redis
-                await redisClient.del('stock:muro:resumen');
+                await redisClient.del('stock:resumen:cervezas');
 
                 // Confirmar procesamiento exitoso
                 channel.ack(msg);

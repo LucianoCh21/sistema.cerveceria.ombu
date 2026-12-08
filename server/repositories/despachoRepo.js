@@ -37,10 +37,11 @@ class DespachoRepository {
      * es un Despacho, con su canilla e id. Sin esto el movimiento quedaría como 'Ajuste'.
      * El contexto dura hasta el fin de la transacción (set_config(..., true)).
      */
-    async marcarContextoStockDespacho(client, idCanilla, idDespacho) {
+    async marcarContextoStockDespacho(client, idCanilla, idDespacho, idUsuario = null) {
+        // ombu.stock_usuario (006_stock_api.sql): el usuario Terminal que despachó.
         await client.query(
-            'SELECT fn_stock_ctx_set($1, NULL, $2, $3, NULL, $4)',
-            ['Despacho', Number(idCanilla), idDespacho, `Despacho #${idDespacho}`]
+            "SELECT fn_stock_ctx_set($1, NULL, $2, $3, NULL, $4), set_config('ombu.stock_usuario', $5, true)",
+            ['Despacho', Number(idCanilla), idDespacho, `Despacho #${idDespacho}`, idUsuario ? String(idUsuario) : '']
         );
     }
 

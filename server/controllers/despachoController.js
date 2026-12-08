@@ -15,7 +15,9 @@ const crearDespacho = async (req, res) => {
             idempotencyKey,
             idTarjeta,
             idCanilla: id_canilla,
-            idFormato: id_formato
+            idFormato: id_formato,
+            // Usuario Terminal que despacha: queda en el movimiento de stock (etapa 4)
+            idUsuario: req.usuario && req.usuario.id
         });
 
         const status = respuesta.idempotencia_aplicada ? 200 : 201;
