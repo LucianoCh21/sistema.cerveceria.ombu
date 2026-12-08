@@ -1,13 +1,20 @@
-# Punto de entrada único de Cervecería Ombú (AE4).
+# Punto de entrada único de Cervecería Ombú.
 #
 # SITE_ADDRESS (deploy/.env) elige el modo:
-#   ":80"              -> modo túnel: HTTP plano; el HTTPS lo pone Cloudflare Tunnel.
+#   ":80"                -> modo túnel: HTTP plano; el HTTPS lo pone Cloudflare Tunnel.
 #   "ombu.midominio.com" -> modo VM: Caddy obtiene el certificado TLS automáticamente
-#                          (requiere 80/443 públicos y DNS apuntando a la VM).
+#                           (requiere 80/443 públicos y DNS apuntando a la VM).
 
 {
-	# Sólo se usa en modo VM (Let's Encrypt). En modo túnel el compose pasa un valor de relleno.
+	# Solo se usa en modo VM (Let's Encrypt). En modo túnel el compose pasa un valor de relleno.
 	email {$ACME_EMAIL}
+
+	servers {
+		# Modo túnel: cloudflared llega desde la red privada de Docker y trae la IP real del
+		# cliente en X-Forwarded-For. Se conserva esa cabecera solo si viene de una IP privada;
+		# un cliente público (modo VM) no puede inyectarla. La API la lee con TRUST_PROXY.
+		trusted_proxies static private_ranges
+	}
 }
 
 {$SITE_ADDRESS} {
@@ -20,12 +27,9 @@
 		-Server
 	}
 
-	# basic_auth SOLO para las páginas estáticas: /api/* queda fuera porque la API
-	# ya usa su propio header "Authorization: Bearer" y ambos chocarían.
-	@estaticos not path /api/*
-	basic_auth @estaticos {
-		{$BASIC_AUTH_USER} {$BASIC_AUTH_HASH}
-	}
+	# Basic auth opcional para las páginas estáticas (nunca para /api/*, que usa su propio
+	# "Authorization: Bearer"). levantar.sh escribe este archivo: vacío si BASIC_AUTH_USER no tiene valor.
+	import /etc/caddy/basic_auth.caddy
 
 	handle /api/* {
 		reverse_proxy api:3000

@@ -93,23 +93,49 @@ Circuito completo del barril, desde que llega hasta que se retira. Las reglas vi
 - **Concurrencia con el despacho:** el cambio bloquea la canilla (`FOR NO KEY UPDATE`) y los barriles; el despacho bloquea el barril. Uno espera al otro: no se pierden ni se duplican litros (probado en `tests/integracion_stock.test.js`).
 - **Panel:** Canillas y barriles (cambiar eligiendo de una lista del depósito), Depósito (recepción, ajuste y retiro con confirmación), Stock por cerveza y Movimientos. El Cajero consulta, pero no ve las acciones.
 
-## Despliegue (AE4)
+## Despliegue (etapa 5)
 
-La solución se publica en Internet con **Docker Compose + Caddy + Cloudflare Tunnel**, sin abrir puertos. Guía de 1 página: [`deploy/LEEME_DESPLIEGUE.md`](deploy/LEEME_DESPLIEGUE.md).
+En producción la base es **Supabase** (PostgreSQL gestionado). En la máquina que publica solo corren la API, el worker, Redis, RabbitMQ, el cliente y **Caddy**, con `docker-compose.deploy.yml` (compose autónomo: no lleva SQL Server ni Postgres). Guía paso a paso y solución de problemas: [`deploy/LEEME_DESPLIEGUE.md`](deploy/LEEME_DESPLIEGUE.md).
+
+Hay dos modos:
+
+1. **Túnel (principal):** una notebook con Docker publica el panel con **Cloudflare Tunnel** (`https://….trycloudflare.com`), sin abrir puertos. Es lo que se usó en el AE4.
+2. **VM (opcional):** una VM (por ejemplo, Azure for Students) con Caddy y HTTPS automático de Let's Encrypt sobre su dominio.
+
+### Desde cero
+
+Lo hace el equipo **una sola vez, en Supabase** (no desde el deploy):
+
+1. Correr las migraciones en el SQL Editor, en orden `001` → `006` → `090` (si la base ya tenía hasta la `005`: correr `006_stock_api.sql` y después de nuevo `090_rls.sql`). Ver [`db/postgres/README.md`](db/postgres/README.md).
+2. El rol del backend `ombu_app` tiene que tener login (en Supabase se crea a mano antes de la `090`: `CREATE ROLE ombu_app LOGIN PASSWORD '…'`). Copiar la cadena del **Session pooler** (puerto 5432; el usuario queda `ombu_app.<project-ref>`).
+3. Crear los usuarios del panel, uno por rol, desde cualquier máquina con el repo (las contraseñas no van al repo):
+   ```bash
+   cd server && npm ci
+   DATABASE_URL='<cadena del Session pooler>' DATABASE_SSL=true npm run crear-usuario
+   ```
+   Admin y Encargado van vinculados a un empleado Encargado; la Terminal, sin empleado.
+
+En la máquina que publica:
 
 ```bash
-cp deploy/.env.deploy.example deploy/.env   # completar (o usar el .env privado del equipo)
-./deploy/levantar.sh --primera-vez          # solo la primera vez: crea y carga OmbuDB (pide confirmación)
-./deploy/levantar.sh                        # arranques siguientes; imprime la URL pública https://….trycloudflare.com
-./deploy/apagar.sh                          # apaga túnel y contenedores SIN borrar volúmenes
+./deploy/generar_env_vm.sh --tunel          # crea deploy/runtime/tunel.env con secretos nuevos (no los muestra)
+nano deploy/runtime/tunel.env               # completar DATABASE_URL (Session pooler, usuario ombu_app)
+mv deploy/runtime/tunel.env deploy/.env     # deploy/.env nunca se commitea
+./deploy/levantar.sh --primera-vez          # verifica la base (no crea ni borra nada), levanta y abre el túnel
+./deploy/smoke-test.sh --credenciales deploy/runtime/smoke.env   # prueba de punta a punta contra la URL
 ```
+
+Modo VM: `./deploy/desplegar_vm.sh <IP> <dominio> <email> [rama]` (genera `deploy/runtime/vm.env`, prepara la VM por SSH, copia el `.env` y levanta con `--vm --primera-vez`).
 
 | Pieza | Rol |
 |---|---|
-| `docker-compose.deploy.yml` | Override del compose base: proyecto `ombu-deploy`, secretos desde `deploy/.env`, puertos internos solo en `127.0.0.1`, servicio `caddy` |
-| `deploy/Caddyfile` | Único origen: `/api/*` → `api:3000`, resto → `client:80`; headers `nosniff`/`DENY`; `basic_auth` solo en páginas estáticas. `SITE_ADDRESS=:80` (túnel) o un dominio (VM con TLS automático) |
-| `deploy/levantar.sh` | Verifica requisitos (incluidos `JWT_SECRET` y `COMPROBANTE_SECRET`), genera `config.js` del cliente (sin tokens), levanta, espera SQL Server y `/api/health`, inicializa la base solo con `--primera-vez`, abre el túnel |
-| `deploy/.env` | **Privado, nunca se commitea** (`.gitignore`). Contraseñas, secretos JWT y de comprobante, y credenciales de acceso |
+| `docker-compose.deploy.yml` | Compose autónomo (proyecto `ombu-deploy`). API y worker con `DATABASE_URL` + `DATABASE_SSL=true`; secretos desde el `.env` (si falta uno, no levanta). Solo Caddy publica puertos |
+| `deploy/Caddyfile` | Único origen: `/api/*` → API, el resto → cliente. Cabeceras `nosniff`/`DENY`/`no-referrer`. Basic auth **opcional** (apagado salvo que `BASIC_AUTH_USER` tenga valor) |
+| `deploy/levantar.sh` | Valida el `.env`, genera `config.js` (sin tokens), fija `TRUST_PROXY` según el modo (túnel = 2, VM = 1), levanta, espera `/api/health` y abre el túnel. **No corre migraciones**: `--primera-vez` solo verifica que la base responda y tenga la tabla `usuario` |
+| `deploy/smoke-test.sh` | Contra la URL, con `curl` y `jq`: health, login de cada rol, 401/403, stock, tap NFC, despacho de prueba idempotente, comprobante, movimiento de stock, refresh y logout. Credenciales por variables de entorno o un archivo fuera del repo |
+| `deploy/reset-demo.sh` | Vuelve saldos, barriles 1–7 y canillas a la semilla con `psql` y las funciones de stock. Pide escribir `RESTAURAR`. No borra despachos, recargas ni movimientos |
+| `deploy/apagar.sh` | Apaga túnel y contenedores sin borrar volúmenes (la base está en Supabase) |
+| `deploy/.env` | **Privado, nunca se commitea.** Plantilla con solo los nombres: `deploy/.env.deploy.example` |
 
 Pruebas automatizadas que no necesitan infraestructura (aisladas, sin base ni red):
 
@@ -123,15 +149,17 @@ Desde `server/`, ejecutar `npm ci --no-audit --no-fund` y `npm run test:unit` co
 
 ## Rendimiento (AE4)
 
-Medición real de latencia por request, hecha el 10/11/2026 sobre el stack de despliegue local (`./deploy/levantar.sh --sin-tunel`), entrando por Caddy en `http://127.0.0.1:8088`.
+Medición real de latencia por request, hecha el 10/11/2026 sobre el stack de despliegue local del AE4 (todavía con SQL Server), entrando por Caddy en `http://127.0.0.1:8088`.
 
 - **Herramienta:** `deploy/carga/medir_latencia.js`, un script Node sin dependencias que cronometra cada request por separado (media, p50, p95, p99, máximo, requests/s y tasa de error).
 - **Máquina:** Linux 6.14 x86_64, 8 CPU, 7 GB de RAM. Todos los contenedores corren en el mismo equipo que el generador de carga.
 - **Escenario despachos:** cada usuario virtual hace tap (`POST /api/nfc/autenticar`) y Media Pinta (`POST /api/despachos`) en las canillas 1–7, con su propia tarjeta de prueba. La latencia informada es la de `POST /api/despachos`. Antes de cada corrida se ejecuta `reset-demo.sh`.
 - **Cómo reproducirlo:**
   ```bash
-  BASE=http://127.0.0.1:8088 TERMINAL_TOKEN=... node deploy/carga/medir_latencia.js canillas 10 20
-  BASE=... TERMINAL_TOKEN=... TARJETAS=T1,T2,... node deploy/carga/medir_latencia.js despachos 10 15
+  # Ingresa con un usuario de prueba de rol Terminal (las credenciales, solo por variables de entorno)
+  export CARGA_EMAIL=... CARGA_PASSWORD=...
+  BASE=http://127.0.0.1:8088 node deploy/carga/medir_latencia.js canillas 10 20
+  BASE=... TARJETAS=T1,T2,... node deploy/carga/medir_latencia.js despachos 10 15
   ```
 
 | Endpoint | Concurrencia | Duración | Requests | req/s | Media | p95 | p99 | Errores |
