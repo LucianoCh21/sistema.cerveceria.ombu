@@ -1520,3 +1520,31 @@ body {
 .mono { font-family: monospace; }
 .roles-detalle { margin-top: 1rem; color: var(--text-secondary); font-size: 0.85rem; }
 #dialogo-password .ticket-modal-content { display: flex; flex-direction: column; gap: 0.5rem; }
+
+/* ===================== Etapa 4: módulo de stock ===================== */
+.btn-peligro { border-color: #ef4444 !important; color: #fca5a5 !important; }
+.btn-primary.btn-peligro { background: #b91c1c; color: #fff !important; }
+.tabla-datos tr.fila-sin-stock td { background: rgba(239, 68, 68, 0.12); }
+.tabla-datos tr.fila-stock-bajo td { background: rgba(245, 158, 11, 0.12); }
+.tabla-datos .delta-neg { color: #fca5a5; }
+.tabla-datos .delta-pos { color: #6ee7b7; }
+.tabla-datos small { color: var(--text-secondary); }
+.tipo-mov { font-size: 0.78rem; padding: 0.1rem 0.45rem; border-radius: 9999px; border: 1px solid var(--border-color); white-space: nowrap; }
+.tipo-Recepcion, .tipo-Conexion { border-color: #10b981; }
+.tipo-Retiro, .tipo-Vaciamiento { border-color: #ef4444; }
+.tipo-Ajuste, .tipo-Desconexion { border-color: #f59e0b; }
+.filtros-movimientos { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: flex-end; margin-bottom: 1rem; }
+.filtros-movimientos label { display: flex; flex-direction: column; gap: 0.25rem; font-size: 0.8rem; color: var(--text-secondary); }
+.filtros-movimientos .form-input { padding: 0.4rem 0.5rem; min-width: 8rem; }
+.paginado { display: flex; gap: 0.8rem; align-items: center; justify-content: flex-end; margin-top: 0.8rem; font-size: 0.85rem; }
+.form-group-ancho { grid-column: 1 / -1; }
+.acciones-form { display: flex; gap: 0.6rem; }
+.section-header #btn-abrir-recepcion { margin-left: auto; }
+.barra-nivel { width: 100%; background: rgba(255, 255, 255, 0.08); border-radius: 9999px; margin-top: 8px; overflow: hidden; height: 10px; }
+.barra-nivel > div { height: 100%; border-radius: 9999px; transition: width 0.6s; }
+.canilla-estado-texto { font-size: 0.8rem; color: var(--text-secondary); margin: 0.2rem 0 0; }
+.acciones-canilla { margin-top: 0.5rem; display: flex; gap: 0.5rem; border-top: 1px solid var(--border-color); padding-top: 0.75rem; }
+.acciones-canilla .btn-conectar { flex: 1; padding: 0.6rem 1rem; font-size: 0.85rem; }
+#dialogo-stock { width: min(32rem, 92vw); overflow-x: hidden; }
+#dialogo-stock .ticket-modal-content { display: flex; flex-direction: column; gap: 0.5rem; }
+#dialogo-stock .form-input { width: 100%; box-sizing: border-box; }

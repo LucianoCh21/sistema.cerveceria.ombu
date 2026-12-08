@@ -56,7 +56,16 @@
                     <span>➕</span> Alta de Canilla
                 </a>
                 <a href="#" class="nav-link" id="nav-link-stock" data-permiso="stock.ver">
-                    <span>🛢️</span> Barriles y Stock
+                    <span>🛢️</span> Canillas y barriles
+                </a>
+                <a href="#" class="nav-link" id="nav-link-deposito" data-permiso="stock.ver">
+                    <span>📦</span> Depósito
+                </a>
+                <a href="#" class="nav-link" id="nav-link-resumen" data-permiso="stock.ver">
+                    <span>📊</span> Stock por cerveza
+                </a>
+                <a href="#" class="nav-link" id="nav-link-movimientos" data-permiso="stock.ver">
+                    <span>📜</span> Movimientos
                 </a>
                 <a href="#terminal-nfc" class="nav-link" id="nav-link-nfc" data-permiso="despachos.operar">
                     <span>📲</span> Lecturas NFC (Tap Wall)
@@ -317,7 +326,7 @@
                 <div id="vista-stock" class="vista-seccion oculta">
                     <section class="section-canillas" aria-labelledby="titulo-stock">
                         <div class="section-header">
-                            <h2 id="titulo-stock">Dashboard de Barriles y Stock</h2>
+                            <h2 id="titulo-stock">Canillas y barriles conectados</h2>
                             <span id="contador-stock" class="counter">Consultando servidor...</span>
                         </div>
                         <div id="dashboard-stock-grid" class="muro-canillas" aria-live="polite">
@@ -326,6 +335,105 @@
                                 <p class="loader-texto">Consultando inventario de barriles...</p>
                                 <span class="loader-subtexto">Sincronizando niveles de stock en tiempo real</span>
                             </div>
+                        </div>
+                    </section>
+                </div>
+
+                <!-- VISTA: DEPÓSITO (etapa 4; consulta stock.ver, recepción stock.recepcionar, ajuste/retiro stock.ajustar) -->
+                <div id="vista-deposito" class="vista-seccion oculta">
+                    <section class="section-canillas">
+                        <div class="section-header">
+                            <h2>Barriles en depósito</h2>
+                            <span id="contador-deposito" class="counter"></span>
+                            <button type="button" id="btn-abrir-recepcion" class="btn-primary" data-permiso="stock.recepcionar">📥 Registrar recepción</button>
+                        </div>
+                        <p id="deposito-mensaje" class="alerta" role="alert" hidden></p>
+                        <table class="tabla-datos">
+                            <thead><tr><th>Barril</th><th>Cerveza</th><th class="num">Litros</th><th>Proveedor · remito</th><th>Lote</th><th>Acciones</th></tr></thead>
+                            <tbody id="deposito-tabla"></tbody>
+                        </table>
+                    </section>
+                    <section id="panel-recepcion" class="form-panel" hidden>
+                        <div class="panel-header">
+                            <h2><span>📥</span> Registrar recepción</h2>
+                            <p>Cada barril queda En depósito. El remito no se puede repetir para el mismo proveedor; las cervezas tienen que ser de ese proveedor.</p>
+                        </div>
+                        <form id="form-recepcion" class="form-grid" novalidate>
+                            <div class="form-group">
+                                <label for="recepcion-proveedor" class="form-label">Proveedor</label>
+                                <select id="recepcion-proveedor" class="form-input" required></select>
+                            </div>
+                            <div class="form-group">
+                                <label for="recepcion-remito" class="form-label">Número de remito</label>
+                                <input type="text" id="recepcion-remito" class="form-input" maxlength="40" required>
+                            </div>
+                            <div class="form-group form-group-ancho">
+                                <label for="recepcion-observaciones" class="form-label">Observaciones (opcional)</label>
+                                <input type="text" id="recepcion-observaciones" class="form-input" maxlength="250">
+                            </div>
+                            <div class="form-group form-group-ancho">
+                                <span class="form-label">Barriles</span>
+                                <table class="tabla-datos">
+                                    <thead><tr><th>Cerveza</th><th class="num">Litros</th><th>Lote (opcional)</th><th></th></tr></thead>
+                                    <tbody id="recepcion-barriles"></tbody>
+                                </table>
+                                <button type="button" id="btn-agregar-barril" class="btn-secundario">➕ Agregar barril</button>
+                            </div>
+                            <p id="recepcion-mensaje" class="alerta" role="alert" hidden></p>
+                            <div class="acciones-form">
+                                <button type="submit" id="recepcion-boton" class="btn-primary">Registrar recepción</button>
+                                <button type="button" id="btn-cancelar-recepcion" class="btn-secundario">Cancelar</button>
+                            </div>
+                        </form>
+                    </section>
+                </div>
+
+                <!-- VISTA: STOCK POR CERVEZA (etapa 4, stock.ver) -->
+                <div id="vista-resumen" class="vista-seccion oculta">
+                    <section class="section-canillas">
+                        <div class="section-header">
+                            <h2>Stock por cerveza</h2>
+                            <span id="resumen-origen" class="counter"></span>
+                        </div>
+                        <table class="tabla-datos">
+                            <thead><tr><th>Cerveza</th><th>Estilo</th><th class="num">En depósito</th><th class="num">Conectado</th><th class="num">Disponible</th><th class="num">Mínimo</th><th class="num">Barriles (dep./con.)</th><th>Alerta</th></tr></thead>
+                            <tbody id="resumen-tabla"></tbody>
+                        </table>
+                    </section>
+                </div>
+
+                <!-- VISTA: MOVIMIENTOS DE STOCK (etapa 4, stock.ver) -->
+                <div id="vista-movimientos" class="vista-seccion oculta">
+                    <section class="section-canillas">
+                        <div class="section-header">
+                            <h2>Movimientos de stock</h2>
+                            <span id="movimientos-total" class="counter"></span>
+                        </div>
+                        <form id="form-movimientos" class="filtros-movimientos">
+                            <label>Desde <input type="date" id="mov-desde" class="form-input"></label>
+                            <label>Hasta <input type="date" id="mov-hasta" class="form-input"></label>
+                            <label>Cerveza <select id="mov-cerveza" class="form-input"><option value="">Todas</option></select></label>
+                            <label>Tipo
+                                <select id="mov-tipo" class="form-input">
+                                    <option value="">Todos</option>
+                                    <option>Recepcion</option><option>Conexion</option><option>Desconexion</option>
+                                    <option>Despacho</option><option>Ajuste</option><option>Retiro</option>
+                                    <option>Vaciamiento</option><option>SaldoInicial</option>
+                                </select>
+                            </label>
+                            <label>Barril <input type="number" id="mov-barril" class="form-input" min="1" placeholder="ID"></label>
+                            <button type="submit" class="btn-primary">Filtrar</button>
+                            <button type="button" id="mov-limpiar" class="btn-secundario">Limpiar</button>
+                        </form>
+                        <p id="movimientos-mensaje" class="alerta" role="alert" hidden></p>
+                        <table class="tabla-datos">
+                            <thead><tr><th>Fecha</th><th>Tipo</th><th>Barril</th><th>Cerveza</th><th class="num">Antes</th><th class="num">Después</th><th class="num">Δ L</th><th>Canilla</th><th>Usuario · empleado</th><th>Motivo</th></tr></thead>
+                            <tbody id="movimientos-tabla"></tbody>
+                        </table>
+                        <div class="paginado">
+                            <button type="button" id="mov-anterior" class="btn-secundario">← Anterior</button>
+                            <span id="mov-pagina"></span>
+                            <button type="button" id="mov-siguiente" class="btn-secundario">Siguiente →</button>
                         </div>
                     </section>
                 </div>
@@ -428,6 +536,29 @@
                         <div class="ticket-actions">
                             <button type="submit" class="btn-primary">Guardar</button>
                             <button type="button" id="password-cancelar" class="btn-cerrar-modal">Cancelar</button>
+                        </div>
+                    </form>
+                </dialog>
+
+                <!-- Etapa 4: confirmación de operaciones de stock (cambiar, desconectar, ajustar, retirar) -->
+                <dialog id="dialogo-stock" class="ticket-modal-card" aria-labelledby="dialogo-stock-titulo">
+                    <form id="form-dialogo-stock" class="ticket-modal-content" novalidate>
+                        <h3 id="dialogo-stock-titulo"></h3>
+                        <p id="dialogo-stock-texto"></p>
+                        <div id="dialogo-stock-grupo-barril" hidden>
+                            <label for="dialogo-stock-barril" class="form-label">Barril del depósito</label>
+                            <select id="dialogo-stock-barril" class="form-input"></select>
+                        </div>
+                        <div id="dialogo-stock-grupo-litros" hidden>
+                            <label for="dialogo-stock-litros" class="form-label">Litros reales</label>
+                            <input type="text" id="dialogo-stock-litros" class="form-input" inputmode="decimal">
+                        </div>
+                        <label for="dialogo-stock-motivo" class="form-label">Motivo</label>
+                        <input type="text" id="dialogo-stock-motivo" class="form-input" maxlength="250" required>
+                        <p id="dialogo-stock-error" class="alerta alerta-error" role="alert" hidden></p>
+                        <div class="ticket-actions">
+                            <button type="submit" id="dialogo-stock-confirmar" class="btn-primary">Confirmar</button>
+                            <button type="button" id="dialogo-stock-cancelar" class="btn-cerrar-modal">Cancelar</button>
                         </div>
                     </form>
                 </dialog>
@@ -687,81 +818,44 @@
             }
         });
 
-        // Navegación interactiva entre vistas (Muro de Canillas vs Terminal NFC)
-        const navMuro = document.getElementById('nav-link-muro');
-        const navAlta = document.getElementById('nav-link-alta');
-        const navNfc = document.getElementById('nav-link-nfc');
-        const navStock = document.getElementById('nav-link-stock');
-        const navRecargas = document.getElementById('nav-link-recargas');
-        const navUsuarios = document.getElementById('nav-link-usuarios');
-        const vistaMuro = document.getElementById('vista-muro-gestion');
-        const vistaNfc = document.getElementById('vista-terminal-nfc');
-        const vistaStock = document.getElementById('vista-stock');
-        const vistaRecargas = document.getElementById('vista-recargas');
-        const vistaUsuarios = document.getElementById('vista-usuarios');
+        // Navegación entre vistas. Cada vista: contenedor, link del menú, título y qué cargar al entrar.
+        const vistas = {
+            muro: { div: 'vista-muro-gestion', nav: 'nav-link-muro', titulo: 'Gestión de Canillas', alEntrar: () => cargarCanillas() },
+            nfc: { div: 'vista-terminal-nfc', nav: 'nav-link-nfc', titulo: 'Terminal Autoservicio NFC', alEntrar: () => window.terminalNfc?.activarVista() },
+            stock: { div: 'vista-stock', nav: 'nav-link-stock', titulo: 'Canillas y barriles', alEntrar: () => window.dashboardStock?.cargarStock() },
+            deposito: { div: 'vista-deposito', nav: 'nav-link-deposito', titulo: 'Depósito', alEntrar: () => window.paginaStock?.deposito() },
+            resumen: { div: 'vista-resumen', nav: 'nav-link-resumen', titulo: 'Stock por cerveza', alEntrar: () => window.paginaStock?.resumen() },
+            movimientos: { div: 'vista-movimientos', nav: 'nav-link-movimientos', titulo: 'Movimientos de stock', alEntrar: () => window.paginaStock?.movimientos() },
+            recargas: { div: 'vista-recargas', nav: 'nav-link-recargas', titulo: 'Recargas de saldo', alEntrar: () => window.paginaRecargas?.activar() },
+            usuarios: { div: 'vista-usuarios', nav: 'nav-link-usuarios', titulo: 'Usuarios', alEntrar: () => window.paginaUsuarios?.activar() }
+        };
         const breadcrumbActive = document.getElementById('breadcrumb-active');
 
         function activarVista(vista) {
             ocultarAlertas();
-
-            // Ocultar todas
-            vistaMuro.classList.add('oculta');
-            vistaNfc.classList.add('oculta');
-            if(vistaStock) vistaStock.classList.add('oculta');
-            vistaRecargas.classList.add('oculta');
-            vistaUsuarios.classList.add('oculta');
-            
-            // Limpiar active de navs
-            navMuro?.classList.remove('active');
-            navAlta?.classList.remove('active');
-            navNfc?.classList.remove('active');
-            navStock?.classList.remove('active');
-            navRecargas?.classList.remove('active');
-            navUsuarios?.classList.remove('active');
-
-            if (vista === 'nfc') {
-                vistaNfc.classList.remove('oculta');
-                navNfc?.classList.add('active');
-                if (breadcrumbActive) breadcrumbActive.textContent = 'Terminal Autoservicio NFC';
-                window.terminalNfc?.activarVista();
-            } else if (vista === 'stock') {
-                if(vistaStock) vistaStock.classList.remove('oculta');
-                navStock?.classList.add('active');
-                if (breadcrumbActive) breadcrumbActive.textContent = 'Barriles y Stock';
-                if (window.dashboardStock && typeof window.dashboardStock.cargarStock === 'function') {
-                    window.dashboardStock.cargarStock();
-                }
-            } else if (vista === 'recargas') {
-                vistaRecargas.classList.remove('oculta');
-                navRecargas?.classList.add('active');
-                if (breadcrumbActive) breadcrumbActive.textContent = 'Recargas de saldo';
-                window.paginaRecargas?.activar();
-            } else if (vista === 'usuarios') {
-                vistaUsuarios.classList.remove('oculta');
-                navUsuarios?.classList.add('active');
-                if (breadcrumbActive) breadcrumbActive.textContent = 'Usuarios';
-                window.paginaUsuarios?.activar();
-            } else {
-                vistaMuro.classList.remove('oculta');
-                navMuro?.classList.add('active');
-                if (breadcrumbActive) breadcrumbActive.textContent = 'Gestión de Canillas';
-                cargarCanillas();
+            const elegida = vistas[vista] || vistas.muro;
+            for (const v of Object.values(vistas)) {
+                document.getElementById(v.div)?.classList.add('oculta');
+                document.getElementById(v.nav)?.classList.remove('active');
             }
+            document.getElementById(elegida.div)?.classList.remove('oculta');
+            document.getElementById(elegida.nav)?.classList.add('active');
+            if (breadcrumbActive) breadcrumbActive.textContent = elegida.titulo;
+            elegida.alEntrar();
         }
 
         // La sesión (src/pages/sesion.js) abre la vista inicial según el rol.
         window.ombuNavegar = activarVista;
 
-        navMuro?.addEventListener('click', (e) => {
-            e.preventDefault();
-            activarVista('muro');
-            window.scrollTo(0, 0);
-        });
-        navAlta?.addEventListener('click', () => { activarVista('muro'); });
-        navRecargas?.addEventListener('click', (e) => { e.preventDefault(); activarVista('recargas'); });
-        navUsuarios?.addEventListener('click', (e) => { e.preventDefault(); activarVista('usuarios'); });
-        navNfc?.addEventListener('click', (e) => { e.preventDefault(); activarVista('nfc'); });
-        navStock?.addEventListener('click', (e) => { e.preventDefault(); activarVista('stock'); });
+        for (const [nombre, v] of Object.entries(vistas)) {
+            document.getElementById(v.nav)?.addEventListener('click', (e) => {
+                e.preventDefault();
+                activarVista(nombre);
+                window.scrollTo(0, 0);
+            });
+        }
+        // "Alta de Canilla" lleva al formulario dentro del muro.
+        document.getElementById('nav-link-alta')?.addEventListener('click', () => { activarVista('muro'); });
 
         // Etapa 3: las canillas se cargan al entrar al muro, después del login (no hay datos públicos).
     </script>
@@ -772,6 +866,7 @@
     <script src="src/terminalNfc.js"></script>
     <!-- Módulo Visual del Dashboard de Stock -->
     <script src="src/pages/dashboardStock.js" type="module"></script>
+    <script src="src/pages/stock.js"></script>
     <script src="src/pages/recargas.js"></script>
     <script src="src/pages/usuarios.js"></script>
     <script src="src/pages/sesion.js"></script>
