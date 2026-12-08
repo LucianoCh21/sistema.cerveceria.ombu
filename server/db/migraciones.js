@@ -11,7 +11,7 @@ const CANDIDATAS = [
 
 const encontrarCarpeta = () => CANDIDATAS.find((dir) => fs.existsSync(path.join(dir, '001_esquema.sql')));
 
-/** Archivos NNN_nombre.sql en orden (001 → 005 → 090). verificaciones.sql queda afuera. */
+/** Archivos NNN_nombre.sql en orden (001 → 006 → 090). verificaciones.sql queda afuera. */
 const listarMigraciones = (dir) =>
     fs.readdirSync(dir)
         .filter((archivo) => /^\d{3}_[\w-]+\.sql$/.test(archivo))

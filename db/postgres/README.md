@@ -1,6 +1,6 @@
 # Migraciones PostgreSQL · Cervecería Ombú
 
-Etapa 1 de la migración de SQL Server a PostgreSQL (después Supabase). Se corren en orden: `001` → `002` → `003` → `004` → `005` → `090`. Son scripts de texto plano, numerados y **re-ejecutables**: correrlos dos veces seguidas no falla ni duplica filas.
+Etapa 1 de la migración de SQL Server a PostgreSQL (después Supabase). Se corren en orden: `001` → `002` → `003` → `004` → `005` → `006` → `090`. Son scripts de texto plano, numerados y **re-ejecutables**: correrlos dos veces seguidas no falla ni duplica filas.
 
 | Orden | Script | Qué hace |
 |---|---|---|
@@ -8,15 +8,16 @@ Etapa 1 de la migración de SQL Server a PostgreSQL (después Supabase). Se corr
 | 2 | `002_stock.sql` | Módulo de stock de Luciano: estados nuevos de barril, `cerveza.stock_minimo_litros`, `recepcionbarriles`, `detallerecepcionbarril`, `movimientostockbarril`, vista `vw_stock_cervezas`, funciones `sp_cambiar_barril_canilla` y `sp_ajustar_litros_barril`, y triggers de auditoría. |
 | 3 | `003_seguridad.sql` | `usuario`, `rol`, `permiso`, `rol_permiso` y `auditoria_acceso`. Carga los roles y permisos. **No crea usuarios ni contraseñas.** |
 | 4 | `004_datos.sql` | Datos de demo: los de `schema.sql` (incluye 2504 despachos y 300 recargas históricos) más los barriles de prueba del módulo de stock. |
-| 5 | `005_search_path.sql` | Fija `search_path = public, pg_temp` en las 6 funciones (corrige el aviso "Function Search Path Mutable" de Supabase). Si se agrega una función, sumarla acá. |
-| 6 | `090_rls.sql` | RLS en todas las tablas, con la política `backend_ombu` para `ombu_app`. Hay que volver a correrlo **cada vez que se agrega una tabla**. |
+| 5 | `005_search_path.sql` | Fija `search_path = public, pg_temp` en las 6 funciones (corrige el aviso "Function Search Path Mutable" de Supabase). Las funciones nuevas lo fijan en su propia definición (ver 006). |
+| 6 | `006_stock_api.sql` | Módulo de stock para la API (etapa 4): columna `movimientostockbarril.id_usuario` (la llenan los triggers desde `ombu.stock_usuario`); nueva versión de `sp_cambiar_barril_canilla` (el barril que sale vuelve a **En depósito** si tiene litros, y acepta barriles con saldo inicial); funciones nuevas `sp_conectar_barril`, `sp_desconectar_barril` y `sp_retirar_barril`. Todas con `search_path = public, pg_temp`; quita `EXECUTE` a `public`, `anon` y `authenticated` y lo da a `ombu_app` (si esos roles no existen, los saltea). |
+| 7 | `090_rls.sql` | RLS en todas las tablas, con la política `backend_ombu` para `ombu_app`. Hay que volver a correrlo **cada vez que se agrega una tabla**. |
 | — | `verificaciones.sql` | Pruebas (no modifica datos). Ver más abajo. |
 
 ## Cómo correrlos con `psql`
 
 ```bash
 export PGURL="postgresql://USUARIO@HOST:PUERTO/BASE"   # la contraseña, en ~/.pgpass o PGPASSWORD
-for f in 001_esquema 002_stock 003_seguridad 004_datos 005_search_path 090_rls; do
+for f in 001_esquema 002_stock 003_seguridad 004_datos 005_search_path 006_stock_api 090_rls; do
   psql "$PGURL" -X -v ON_ERROR_STOP=1 -f "db/postgres/$f.sql" || break
 done
 psql "$PGURL" -X -v ON_ERROR_STOP=1 -f db/postgres/verificaciones.sql
@@ -26,6 +27,8 @@ psql "$PGURL" -X -v ON_ERROR_STOP=1 -f db/postgres/verificaciones.sql
 - Correr los scripts **como dueño de las tablas**: el usuario `postgres` en Supabase o el de `POSTGRES_USER` en local.
 - **En Supabase**, antes de `090_rls.sql` hay que crear el rol del backend con su contraseña (paso 1 de la guía RLS):
   `CREATE ROLE ombu_app LOGIN PASSWORD '...';`. Si no existe, `090_rls.sql` lo crea **sin login**: sirve para probar en local, pero el backend no podría conectarse con él.
+- **En Supabase, si la base ya existía (etapa 4):** correr `006_stock_api.sql` y **después de nuevo `090_rls.sql`**, para que la columna y las funciones nuevas queden con los permisos y el RLS de siempre.
+- **Base local que ya existía:** alcanza con correr solo `006_stock_api.sql` (no borra datos).
 
 ## En local, con Docker
 
@@ -42,7 +45,7 @@ Con `psql`, a mano:
 
 ```bash
 docker compose up -d postgres
-for f in 001_esquema 002_stock 003_seguridad 004_datos 005_search_path 090_rls; do
+for f in 001_esquema 002_stock 003_seguridad 004_datos 005_search_path 006_stock_api 090_rls; do
   docker exec -i ombu-postgres sh -c 'psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -f /migraciones/'"$f"'.sql' || break
 done
 docker exec -i ombu-postgres sh -c 'psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f /migraciones/verificaciones.sql'
@@ -77,7 +80,9 @@ Queda publicado solo en `127.0.0.1:15432`.
   | `WITH (UPDLOCK, HOLDLOCK)` | `SELECT … FOR UPDATE` |
   | `THROW 501xx, 'mensaje'` | `RAISE EXCEPTION 'mensaje' USING ERRCODE = 'OM1xx'`, con el mismo número y el mismo mensaje |
 
-  Claves de contexto: `tipo`, `empleado`, `canilla`, `despacho`, `recepcion` y `motivo`.
+  Claves de contexto: `tipo`, `empleado`, `canilla`, `despacho`, `recepcion` y `motivo` (más `usuario`, desde 006: el usuario del sistema que operó).
+- **Cambio respecto de la función de Luciano (006):** en `sp_cambiar_barril_canilla` el barril que sale con litros pasaba a `Retirado`, y un Retirado nunca se puede volver a conectar: un barril a medio consumir que se sacaba para limpiar la línea o cambiar de variedad quedaba perdido. Ahora vuelve a `En depósito` (sin datos de conexión; la historia queda en los movimientos) y `Retirado` queda solo para la baja explícita (`sp_retirar_barril`, que usa el mismo criterio de Luciano: Retirado si quedan litros, Vacío si no).
+- **Bloqueo de la canilla:** las funciones de 006 la bloquean con `FOR NO KEY UPDATE` (no `FOR UPDATE`). Dos cambios en la misma canilla igual se ponen en fila, pero un despacho en curso, que al insertar en `despacho` pide `KEY SHARE` sobre la canilla por la FK, ya no queda en deadlock con el cambio de barril.
 - **Vista con `security_invoker`:** `vw_stock_cervezas` respeta el RLS de quien la consulta. Sin eso, Supabase la marca como "security definer view".
 
 ### Códigos de error propios
@@ -105,6 +110,13 @@ Queda publicado solo en `127.0.0.1:15432`.
 | `OM127` | `sp_cambiar_barril_canilla` | el barril nuevo no tiene recepción registrada |
 | `OM128` | `sp_cambiar_barril_canilla` | no se pudo desconectar el barril anterior |
 | `OM129` | `sp_cambiar_barril_canilla` | no se pudo conectar el barril nuevo |
+| `OM130` | `sp_conectar_barril` | la canilla ya tiene un barril conectado (para reemplazarlo, cambio de barril) |
+| `OM131` | `sp_desconectar_barril` | el empleado no está habilitado |
+| `OM132` | `sp_desconectar_barril` | falta el motivo |
+| `OM133` | `sp_desconectar_barril`, `sp_retirar_barril` | el barril no existe |
+| `OM134` | `sp_desconectar_barril` | el barril no está conectado |
+| `OM135` | `sp_retirar_barril` | el barril está conectado (primero se desconecta o se cambia) |
+| `OM136` | `sp_retirar_barril` | el barril no está En depósito |
 | `OM140` | `004_datos.sql` | no hay empleado habilitado para cargar el stock de prueba |
 
 ## Verificaciones (`verificaciones.sql`)
@@ -114,7 +126,7 @@ Queda publicado solo en `127.0.0.1:15432`.
   - Recepción nueva: el trigger registra el movimiento, y una recepción inválida se rechaza con `OM101`.
   - Historial de movimientos.
   - Controles que deben devolver 0 filas, más dos controles del script original.
-- **Sección 8, demo del cambio de barril en la canilla 1:** el anterior queda Retirado con su remanente, el nuevo queda Conectado, y se registran los movimientos `Desconexion` y `Conexion` con empleado y canilla. También muestra los errores de negocio con su SQLSTATE.
+- **Sección 8, demo del cambio de barril en la canilla 1:** el anterior vuelve a En depósito con su remanente (desde 006), el nuevo queda Conectado, y se registran los movimientos `Desconexion` y `Conexion` con empleado y canilla. También muestra los errores de negocio con su SQLSTATE (incluidos los de 006) y un barril de la semilla que se desconecta y se vuelve a conectar.
 - **RLS:**
   - Todas las tablas con RLS y su política.
   - Con el rol `anon`, error de permiso en una tabla, en la vista y en una función.

@@ -10,7 +10,7 @@
     "test": "node --test --experimental-test-coverage tests/",
     "test:unit": "node run-unit-tests.js",
     "lint": "eslint .",
-    "test:integracion": "node --test --test-reporter=spec tests/integracion_pg.test.js",
+    "test:integracion": "node --test --test-concurrency=1 --test-reporter=spec tests/integracion_pg.test.js tests/integracion_stock.test.js",
     "crear-usuario": "node scripts/crearUsuario.js"
   },
   "repository": {
