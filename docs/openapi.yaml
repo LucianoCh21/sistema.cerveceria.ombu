@@ -17,7 +17,15 @@ info:
     (se registra en `auditoria_acceso`). Cada operación indica su permiso en `x-permisos`
     (alcanza con tener uno de la lista). Matriz completa en docs/ROLES_Y_PERMISOS.md.
     Los errores usan el formato `{ ok: false, error, codigo }`.
-  version: 2.0.0
+
+
+    **Stock (etapa 4).** Las reglas de stock viven en la base (db/postgres/002_stock.sql y
+    006_stock_api.sql): la API llama a sus funciones dentro de una transacción en la que deja el
+    usuario (`ombu.stock_usuario`), y el empleado sale siempre del JWT. Los errores `OM1xx` de la
+    base se traducen así: **404** si el barril o la canilla no existen, **409** si el estado no lo
+    permite o la canilla está ocupada, **400** si los datos son inválidos. El mensaje es el de la
+    base. Cada operación invalida la caché del resumen (`stock:resumen:cervezas`).
+  version: 2.1.0
 servers:
   - url: /api
     description: Mismo origen detrás de Caddy (despliegue)
@@ -219,6 +227,94 @@ components:
       properties:
         id_barril: { type: integer }
         id_canilla: { type: integer }
+        motivo: { type: string, maxLength: 250, default: Conexión de barril }
+    Motivo:
+      type: object
+      required: [motivo]
+      properties:
+        motivo: { type: string, maxLength: 250, example: Limpieza de la línea }
+    CambiarBarrilRequest:
+      type: object
+      required: [id_barril, motivo]
+      properties:
+        id_barril: { type: integer, description: Barril En depósito con litros (elegido de GET /stock/deposito) }
+        motivo: { type: string, maxLength: 250 }
+    AjusteRequest:
+      type: object
+      required: [litros, motivo]
+      properties:
+        litros: { type: number, minimum: 0, multipleOf: 0.01, description: Litros reales (0 → Vacío). Hasta la capacidad del barril. }
+        motivo: { type: string, maxLength: 250 }
+    RecepcionRequest:
+      type: object
+      required: [id_proveedor, numero_remito, barriles]
+      properties:
+        id_proveedor: { type: integer }
+        numero_remito: { type: string, maxLength: 40, description: Único por proveedor }
+        observaciones: { type: string, maxLength: 250 }
+        barriles:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            type: object
+            required: [id_cerveza, litros]
+            properties:
+              id_cerveza: { type: integer, description: Tiene que ser una cerveza del proveedor }
+              litros: { type: number, exclusiveMinimum: true, minimum: 0, multipleOf: 0.01 }
+              lote: { type: string, maxLength: 60 }
+    ResultadoCambio:
+      type: object
+      description: Fila que devuelve sp_cambiar_barril_canilla / sp_conectar_barril.
+      properties:
+        id_canilla: { type: integer }
+        id_barril_anterior: { type: integer, nullable: true }
+        id_barril_nuevo: { type: integer }
+        cerveza_conectada: { type: string }
+        litros_restantes: { type: number }
+        estado_barril: { type: string }
+        estado_canilla: { type: string }
+        resultado: { type: string }
+    StockCerveza:
+      type: object
+      description: Fila de vw_stock_cervezas.
+      properties:
+        id_cerveza: { type: integer }
+        cerveza: { type: string }
+        estilo: { type: string }
+        stock_minimo_litros: { type: number }
+        litros_en_deposito: { type: number }
+        litros_conectados: { type: number }
+        litros_disponibles: { type: number }
+        barriles_en_deposito: { type: integer }
+        barriles_conectados: { type: integer }
+        barriles_vacios: { type: integer }
+        barriles_agotados_legacy: { type: integer }
+        barriles_retirados: { type: integer }
+        alerta_stock: { type: string, enum: [SIN STOCK, STOCK BAJO, DISPONIBLE] }
+    Movimiento:
+      type: object
+      properties:
+        id_movimiento: { type: string, description: BIGINT como texto }
+        fecha_hora: { type: string, format: date-time }
+        tipo_movimiento: { type: string, enum: [SaldoInicial, Recepcion, Ajuste, Conexion, Desconexion, Despacho, Retiro, Vaciamiento] }
+        id_barril: { type: integer }
+        id_cerveza: { type: integer }
+        cerveza: { type: string }
+        litros_antes: { type: number }
+        litros_despues: { type: number }
+        delta_litros: { type: number }
+        id_canilla: { type: integer, nullable: true }
+        numero_canilla: { type: integer, nullable: true }
+        id_empleado: { type: integer, nullable: true }
+        empleado: { type: string, nullable: true }
+        id_usuario: { type: integer, nullable: true }
+        usuario: { type: string, nullable: true, description: Email del usuario que operó }
+        id_recepcion: { type: integer, nullable: true }
+        id_despacho: { type: string, nullable: true }
+        motivo: { type: string }
+        estado_anterior: { type: string, nullable: true }
+        estado_nuevo: { type: string, nullable: true }
     Canilla:
       type: object
       properties:
@@ -235,6 +331,19 @@ components:
       content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
     Prohibido:
       description: "JWT válido pero sin el permiso (SIN_PERMISO). Queda en auditoria_acceso."
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    ErrorStock404:
+      description: "El barril o la canilla no existen (BARRIL_NO_ENCONTRADO, CANILLA_NO_ENCONTRADA)."
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    ErrorStock409:
+      description: >
+        El estado no lo permite: BARRIL_NO_DISPONIBLE (vacío, retirado o sin litros), BARRIL_CONECTADO,
+        BARRIL_NO_CONECTADO, BARRIL_YA_CONECTADO, CANILLA_OCUPADA, CANILLA_NO_DISPONIBLE (no está Activa
+        ni Sin Stock), ESTADO_NO_PERMITIDO, BARRIL_SIN_RECEPCION, EMPLEADO_NO_HABILITADO (el empleado del
+        usuario no es Encargado ni de Reposición), USUARIO_SIN_EMPLEADO, CONFLICTO_CONCURRENTE.
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    ErrorStock400:
+      description: "Datos inválidos: DATOS_INVALIDOS, MOTIVO_REQUERIDO, LITROS_FUERA_DE_RANGO, ESTADO_INVALIDO, AJUSTE_SIN_CAMBIOS."
       content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
     ErrorInterno:
       description: Error no controlado (por ejemplo, PostgreSQL caído). Incluye `traceId`.
@@ -559,45 +668,193 @@ paths:
   /barriles/conectar:
     post:
       tags: [Barriles]
-      summary: Conecta un barril a una canilla (Admin y Encargado; el Cajero NO opera barriles)
-      description: Bloquea la canilla (FOR UPDATE) y registra como responsable al empleado del usuario logueado.
+      summary: Conecta un barril En depósito en una canilla libre (sp_conectar_barril)
+      description: >
+        Si la canilla ya tiene un barril responde 409 CANILLA_OCUPADA (para reemplazarlo,
+        POST /canillas/{id}/cambiar-barril). La canilla tiene que estar Activa o Sin Stock.
       x-permisos: [barriles.operar]
       requestBody:
         required: true
         content: { application/json: { schema: { $ref: '#/components/schemas/ConectarBarrilRequest' } } }
       responses:
-        '200': { description: Barril conectado; invalida la caché stock:muro:resumen }
-        '400': { description: Faltan campos }
+        '200': { description: "`{ ok, message, conexion: ResultadoCambio }`" }
+        '400': { $ref: '#/components/responses/ErrorStock400' }
         '401': { $ref: '#/components/responses/NoAutorizado' }
         '403': { $ref: '#/components/responses/Prohibido' }
-        '404': { description: Barril no encontrado o 'Retirado' }
-        '409': { description: "La canilla ya tiene un barril, el barril está en otra canilla o 'Agotado', o USUARIO_SIN_EMPLEADO" }
-        '500': { description: Error interno }
-  /barriles/{id}:
-    delete:
+        '404': { $ref: '#/components/responses/ErrorStock404' }
+        '409': { $ref: '#/components/responses/ErrorStock409' }
+        '500': { $ref: '#/components/responses/ErrorInterno' }
+  /barriles/{id}/desconectar:
+    post:
       tags: [Barriles]
-      summary: Retira un barril (baja lógica)
+      summary: Desconecta un barril sin reemplazarlo (sp_desconectar_barril)
+      description: Con litros vuelve a En depósito (se puede volver a conectar); en cero queda Vacío. La canilla queda Sin Stock.
+      x-permisos: [barriles.operar]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/Motivo' } } }
+      responses:
+        '200': { description: "`{ ok, barril: { id_barril, id_canilla, litros_restantes, estado_anterior, estado_nuevo } }`" }
+        '400': { $ref: '#/components/responses/ErrorStock400' }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '404': { $ref: '#/components/responses/ErrorStock404' }
+        '409': { $ref: '#/components/responses/ErrorStock409' }
+        '500': { $ref: '#/components/responses/ErrorInterno' }
+  /barriles/{id}/ajuste:
+    post:
+      tags: [Barriles]
+      summary: Ajusta los litros de un barril NO conectado (sp_ajustar_litros_barril)
       x-permisos: [stock.ajustar]
       parameters:
         - { name: id, in: path, required: true, schema: { type: integer } }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/AjusteRequest' } } }
       responses:
-        '204': { description: Retirado; invalida la caché stock:muro:resumen }
-        '400': { description: El barril ya estaba retirado }
+        '200': { description: "`{ ok, ajuste: { id_barril, litros_antes, litros_despues, delta_litros, estado_anterior, estado_nuevo } }`" }
+        '400': { $ref: '#/components/responses/ErrorStock400' }
         '401': { $ref: '#/components/responses/NoAutorizado' }
         '403': { $ref: '#/components/responses/Prohibido' }
-        '404': { description: Barril no encontrado }
-        '500': { description: Error interno }
+        '404': { $ref: '#/components/responses/ErrorStock404' }
+        '409': { description: "Barril conectado (BARRIL_CONECTADO) u otro estado que no lo permite" }
+        '500': { $ref: '#/components/responses/ErrorInterno' }
+  /barriles/{id}:
+    delete:
+      tags: [Barriles]
+      summary: Retira un barril (baja lógica, sp_retirar_barril)
+      description: >
+        Solo barriles En depósito. Queda Retirado si le quedan litros y Vacío si no (mismo criterio
+        que el cambio de barril). Un barril conectado responde 409: primero se desconecta o se cambia.
+        El motivo va en el cuerpo o en `?motivo=`.
+      x-permisos: [stock.ajustar]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+        - { name: motivo, in: query, required: false, schema: { type: string } }
+      requestBody:
+        required: false
+        content: { application/json: { schema: { $ref: '#/components/schemas/Motivo' } } }
+      responses:
+        '200': { description: "`{ ok, retiro: { id_barril, litros_antes, litros_despues, estado_anterior, estado_nuevo } }`" }
+        '400': { $ref: '#/components/responses/ErrorStock400' }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '404': { $ref: '#/components/responses/ErrorStock404' }
+        '409': { $ref: '#/components/responses/ErrorStock409' }
+        '500': { $ref: '#/components/responses/ErrorInterno' }
+  /canillas/{id}/cambiar-barril:
+    post:
+      tags: [Canillas, Barriles]
+      summary: Cambia el barril de la canilla por uno del depósito (sp_cambiar_barril_canilla)
+      description: >
+        En una sola transacción: el barril que sale vuelve a En depósito si le quedan litros (Vacío si
+        no) y el nuevo queda Conectado; la canilla pasa a Activa. También sirve para una canilla sin
+        barril. Bloquea la canilla y los barriles: un despacho en curso en la misma canilla termina
+        antes o después, sin perder ni duplicar litros.
+      x-permisos: [barriles.operar]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/CambiarBarrilRequest' } } }
+      responses:
+        '200': { description: "`{ ok, cambio: ResultadoCambio }`" }
+        '400': { $ref: '#/components/responses/ErrorStock400' }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '404': { $ref: '#/components/responses/ErrorStock404' }
+        '409': { $ref: '#/components/responses/ErrorStock409' }
+        '500': { $ref: '#/components/responses/ErrorInterno' }
   /stock/resumen:
     get:
       tags: [Stock]
-      summary: Resumen de stock por canilla, con caché Redis de 60 s
-      description: "`origen` indica `redis-cache` o `sql-server` (nombre histórico: la consulta va a PostgreSQL)."
+      summary: Stock por cerveza (vw_stock_cervezas) con la alerta, caché Redis de 60 s
+      description: "`origen`: `redis-cache` o `postgres`. Ordenado: primero SIN STOCK, después STOCK BAJO."
       x-permisos: [stock.ver]
       responses:
-        '200': { description: "`{ origen, data: [...] }`" }
+        '200':
+          description: Resumen
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  origen: { type: string, enum: [redis-cache, postgres] }
+                  data: { type: array, items: { $ref: '#/components/schemas/StockCerveza' } }
         '401': { $ref: '#/components/responses/NoAutorizado' }
         '403': { $ref: '#/components/responses/Prohibido' }
-        '500': { description: Error interno }
+        '500': { $ref: '#/components/responses/ErrorInterno' }
+  /stock/deposito:
+    get:
+      tags: [Stock]
+      summary: Barriles En depósito con litros > 0 (para elegir al conectar o cambiar)
+      x-permisos: [stock.ver]
+      responses:
+        '200': { description: "`{ data: [{ id_barril, id_cerveza, cerveza, estilo, litros_totales, litros_restantes, estado, lote_proveedor, numero_remito, fecha_recepcion, proveedor }] }`" }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '500': { $ref: '#/components/responses/ErrorInterno' }
+  /stock/movimientos:
+    get:
+      tags: [Stock]
+      summary: Historial de movimientos de stock con filtros y paginado
+      x-permisos: [stock.ver]
+      parameters:
+        - { name: desde, in: query, schema: { type: string, format: date }, description: Desde esa fecha (incluida) }
+        - { name: hasta, in: query, schema: { type: string, format: date }, description: Hasta esa fecha (incluye el día completo) }
+        - { name: id_barril, in: query, schema: { type: integer } }
+        - { name: id_cerveza, in: query, schema: { type: integer } }
+        - { name: tipo, in: query, schema: { type: string, enum: [SaldoInicial, Recepcion, Ajuste, Conexion, Desconexion, Despacho, Retiro, Vaciamiento] } }
+        - { name: pagina, in: query, schema: { type: integer, minimum: 1, default: 1 } }
+        - { name: por_pagina, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 25 } }
+      responses:
+        '200':
+          description: Página de movimientos, del más nuevo al más viejo
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  pagina: { type: integer }
+                  por_pagina: { type: integer }
+                  total: { type: integer }
+                  paginas: { type: integer }
+                  movimientos: { type: array, items: { $ref: '#/components/schemas/Movimiento' } }
+        '400': { description: Filtro inválido (fecha, tipo o número) }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '500': { $ref: '#/components/responses/ErrorInterno' }
+  /stock/catalogo:
+    get:
+      tags: [Stock]
+      summary: Proveedores con sus cervezas (formulario de recepción)
+      x-permisos: [stock.recepcionar]
+      responses:
+        '200': { description: "`{ data: [{ id_proveedor, proveedor, cervezas: [{ id_cerveza, nombre }] }] }`" }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '500': { $ref: '#/components/responses/ErrorInterno' }
+  /stock/recepciones:
+    post:
+      tags: [Stock]
+      summary: Registra una recepción con uno o varios barriles
+      description: >
+        En una sola transacción: cabecera (recepcionbarriles), un barril En depósito por línea y su
+        detalle; el trigger de la base valida que la cerveza sea del proveedor y registra el
+        movimiento Recepcion. Si algo falla no queda nada.
+      x-permisos: [stock.recepcionar]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/RecepcionRequest' } } }
+      responses:
+        '201': { description: "`{ ok, recepcion: { id_recepcion, id_proveedor, id_empleado, numero_remito, fecha_recepcion, barriles: [{ id_barril, id_cerveza, litros, lote, estado }] } }`" }
+        '400': { description: "Datos inválidos o cerveza de otro proveedor (RECEPCION_INVALIDA), proveedor o cerveza inexistente (REFERENCIA_INVALIDA)" }
+        '401': { $ref: '#/components/responses/NoAutorizado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '409': { description: "Remito repetido para el proveedor (REMITO_DUPLICADO) o USUARIO_SIN_EMPLEADO" }
+        '500': { $ref: '#/components/responses/ErrorInterno' }
   /health:
     get:
       tags: [Salud]

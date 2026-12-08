@@ -40,7 +40,7 @@ cd server
 npm install
 npm run init-db
 \`\`\`
-*Este comando corre en orden las migraciones de `db/postgres/` (esquema, stock, seguridad, datos de demo, `search_path` y RLS). No borra nada: se puede correr sobre una base con datos. Con Docker: `docker compose exec api node init-db.js`.*
+*Este comando corre en orden las migraciones de `db/postgres/` (esquema, stock, seguridad, datos de demo, `search_path`, stock para la API y RLS). No borra nada: se puede correr sobre una base con datos. Con Docker: `docker compose exec api node init-db.js`.*
 
 ### 4. Iniciar el Servidor API y el Consumidor
 En la misma carpeta `server/`, encienda la aplicación:
@@ -73,6 +73,25 @@ Resumen; el detalle de roles, permisos y rutas está en [`docs/ROLES_Y_PERMISOS.
 | CORS | Solo `CLIENT_ORIGIN` (lista separada por comas), con credenciales. Detrás de Caddy hay un solo origen. |
 | Secretos | Solo por variables de entorno (`.env`, `deploy/.env`, nunca en el repo). La API **no arranca** si falta `JWT_SECRET` o `COMPROBANTE_SECRET`. Ya no existen `ADMIN_TOKEN`, `TERMINAL_TOKEN` ni `DEMO_MODE`, y el cliente no tiene tokens. |
 | Proxy | `TRUST_PROXY` (por ejemplo `1` detrás de Caddy) para que el rate limit y la auditoría vean la IP real. |
+
+## Stock (etapa 4)
+
+Circuito completo del barril, desde que llega hasta que se retira. Las reglas viven en la base (`db/postgres/002_stock.sql` y `006_stock_api.sql`); la API (`server/services/stockService.js` y `server/repositories/stockRepo.js`) llama a sus funciones dentro de una transacción y no repite la lógica en Node.
+
+| Operación | Ruta | Permiso | En la base |
+|---|---|---|---|
+| Recepción (uno o varios barriles) | `POST /api/stock/recepciones` | `stock.recepcionar` | cabecera + barriles En depósito + detalle en una transacción; el trigger valida el proveedor y registra el movimiento. Remito único por proveedor (409) |
+| Cambiar el barril de una canilla | `POST /api/canillas/:id/cambiar-barril` | `barriles.operar` | `sp_cambiar_barril_canilla` |
+| Conectar en una canilla libre / desconectar | `POST /api/barriles/conectar` · `POST /api/barriles/:id/desconectar` | `barriles.operar` | `sp_conectar_barril` · `sp_desconectar_barril` |
+| Ajustar litros (barril no conectado) | `POST /api/barriles/:id/ajuste` | `stock.ajustar` | `sp_ajustar_litros_barril` |
+| Retirar (baja lógica) | `DELETE /api/barriles/:id` | `stock.ajustar` | `sp_retirar_barril`: Retirado si quedan litros, Vacío si no |
+| Depósito, stock por cerveza, movimientos | `GET /api/stock/deposito` · `/resumen` · `/movimientos` | `stock.ver` | barriles En depósito · `vw_stock_cervezas` (alerta SIN STOCK / STOCK BAJO / DISPONIBLE, caché Redis 60 s) · `movimientostockbarril` con filtros y paginado |
+
+- **Quién operó:** el empleado sale del JWT y el usuario queda en cada movimiento (`id_usuario`, vía `ombu.stock_usuario`).
+- **Errores de la base → HTTP:** 404 si no existe, 409 si el estado no lo permite o la canilla está ocupada, 400 si los datos son inválidos.
+- **El barril que sale de una canilla con litros vuelve al depósito** y se puede volver a conectar (antes quedaba Retirado); los barriles de la semilla también. Retirado es solo la baja explícita.
+- **Concurrencia con el despacho:** el cambio bloquea la canilla (`FOR NO KEY UPDATE`) y los barriles; el despacho bloquea el barril. Uno espera al otro: no se pierden ni se duplican litros (probado en `tests/integracion_stock.test.js`).
+- **Panel:** Canillas y barriles (cambiar eligiendo de una lista del depósito), Depósito (recepción, ajuste y retiro con confirmación), Stock por cerveza y Movimientos. El Cajero consulta, pero no ve las acciones.
 
 ## Despliegue (AE4)
 
@@ -139,9 +158,9 @@ Problemas detectados y **no** corregidos en esta entrega, presentados como *obse
 |---|---|---|---|
 | 1 | El comprobante `GET /api/despachos/:id/comprobante` responde sin token | No hay control de propietario (IDOR); la terminal lo abre con `window.open`, que no puede enviar `Authorization` | **Hecho (etapa 3):** enlace firmado con HMAC y vencimiento de 15 min. Pendiente: QR de validación |
 | 2 | CORS acepta cualquier origen | El callback de `cors` termina siempre en `callback(null, true)` (`server/index.js`) | **Hecho (etapa 3):** solo `CLIENT_ORIGIN`, con credenciales |
-| 3 | Canillas, barriles y stock ejecutan SQL en el controlador | Anti-patrón "Controlador Gordo": mezcla HTTP y datos (Mantenibilidad) | Extraer `services/` y `repositories/` como en el módulo de despachos |
-| 4 | Algunas entradas inválidas terminan en 500 | Lista de estados de canilla distinta del CHECK de la base; número duplicado y tipos de `conectarBarril` sin validar | Validación de esquema en el backend y traducción de errores SQL a 400/409 |
-| 5 | No se puede dar de alta un barril y conectarlo | El modelo no tiene estado `Disponible`; conectar acepta cualquier barril no retirado, incluso uno en uso | Propuesta IB: estado `Disponible`, alta con ID generado, selector en el panel y conectar solo desde `Disponible` |
+| 3 | Canillas, barriles y stock ejecutan SQL en el controlador | Anti-patrón "Controlador Gordo": mezcla HTTP y datos (Mantenibilidad) | **Hecho para barriles y stock (etapa 4):** `stockService` + `stockRepo`. Pendiente: canillas |
+| 4 | Algunas entradas inválidas terminan en 500 | Lista de estados de canilla distinta del CHECK de la base; número duplicado y tipos de `conectarBarril` sin validar | **Hecho para stock (etapa 4):** validación de entrada y traducción de `OM1xx`/`23505` a 400/404/409 |
+| 5 | No se puede dar de alta un barril y conectarlo | El modelo no tiene estado `Disponible`; conectar acepta cualquier barril no retirado, incluso uno en uso | **Hecho (etapa 4):** recepción con ID generado → `En depósito`; conectar y cambiar solo desde `En depósito`, eligiendo de una lista en el panel |
 | 6 | `/api/health` abre una conexión AMQP en cada llamada | Costo de conexión por sondeo; también devuelve 503 si cae RabbitMQ aunque la API siga operativa | Reusar el canal compartido y separar liveness de readiness |
 | 7 | El Outbox Publisher corre con `setInterval` dentro de la API | Con dos réplicas ambas publicarían los mismos eventos | Proceso propio con una sola instancia, o `UPDLOCK, READPAST` al tomar pendientes |
 | 8 | Tokens fijos por rol, sin JWT | Credenciales compartidas y sin expiración | **Hecho (etapa 3):** usuarios con bcrypt, JWT de 15 min, refresh en cookie httpOnly y permisos por rol |
