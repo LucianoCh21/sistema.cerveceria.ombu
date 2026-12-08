@@ -29,7 +29,16 @@ psql "$PGURL" -X -v ON_ERROR_STOP=1 -f db/postgres/verificaciones.sql
 
 ## En local, con Docker
 
-El servicio `postgres` de `docker-compose.yml` tiene el perfil `postgres`, así que no arranca con un `docker compose up` común ni en el despliegue. Toma usuario, contraseña y base del `.env` de la raíz (`POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` y `POSTGRES_PORT`; los nombres están en `.env.example`). Esta carpeta se monta en el contenedor como `/migraciones`.
+Desde la etapa 2, el servicio `postgres` de `docker-compose.yml` es la base de la API y el worker: arranca con `docker compose up`. Toma usuario, contraseña y base del `.env` de la raíz (`POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` y `POSTGRES_PORT`; los nombres están en `.env.example`). Esta carpeta se monta en el contenedor `postgres` como `/migraciones` y en el de la API como `/db/postgres`.
+
+La forma más simple de correr las migraciones es el runner de la API (no destructivo, frena ante el primer error):
+
+```bash
+docker compose up -d
+docker compose exec api node init-db.js
+```
+
+Con `psql`, a mano:
 
 ```bash
 docker compose up -d postgres

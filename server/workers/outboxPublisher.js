@@ -6,7 +6,7 @@
  */
 
 const amqp = require('amqplib');
-const { getConnection, sql } = require('../config/db');
+const { query } = require('../config/db');
 require('dotenv').config();
 
 const rabbitUrl = process.env.RABBITMQ_URL || 'amqp://guest:guest@localhost:5672';
@@ -53,26 +53,26 @@ const initConfirmChannel = async () => {
  */
 const procesarEventosPendientes = async () => {
     try {
-        const pool = await getConnection();
         const ch = await initConfirmChannel();
         if (!ch) {
             return; // Esperar al siguiente ciclo si el broker no está accesible
         }
 
-        const pendientes = await pool.request().query(`
-            SELECT TOP ${LOTE_MAX} id_evento, tipo, payload, intentos
-            FROM EventoOutbox
+        const pendientes = await query(`
+            SELECT id_evento, tipo, payload, intentos
+            FROM eventooutbox
             WHERE publicado_en IS NULL
             ORDER BY id_evento ASC
-        `);
+            LIMIT $1
+        `, [LOTE_MAX]);
 
-        if (pendientes.recordset.length === 0) {
+        if (pendientes.rows.length === 0) {
             return;
         }
 
-        console.log(`[OutboxPublisher] Procesando ${pendientes.recordset.length} evento(s) pendiente(s)...`);
+        console.log(`[OutboxPublisher] Procesando ${pendientes.rows.length} evento(s) pendiente(s)...`);
 
-        for (const ev of pendientes.recordset) {
+        for (const ev of pendientes.rows) {
             try {
                 const messageBuffer = Buffer.from(ev.payload);
                 ch.publish(
@@ -93,25 +93,13 @@ const procesarEventosPendientes = async () => {
                 await ch.waitForConfirms();
 
                 // Marcar como publicado
-                await pool.request()
-                    .input('id', sql.BigInt, ev.id_evento)
-                    .query(`
-                        UPDATE EventoOutbox 
-                        SET publicado_en = SYSDATETIME() 
-                        WHERE id_evento = @id
-                    `);
+                await query('UPDATE eventooutbox SET publicado_en = now() WHERE id_evento = $1', [ev.id_evento]);
 
                 console.log(`[OutboxPublisher] Evento #${ev.id_evento} (${ev.tipo}) publicado y confirmado con éxito.`);
 
             } catch (pubErr) {
                 console.error(`[OutboxPublisher] Error al publicar evento #${ev.id_evento}:`, pubErr.message);
-                await pool.request()
-                    .input('id', sql.BigInt, ev.id_evento)
-                    .query(`
-                        UPDATE EventoOutbox 
-                        SET intentos = intentos + 1 
-                        WHERE id_evento = @id
-                    `);
+                await query('UPDATE eventooutbox SET intentos = intentos + 1 WHERE id_evento = $1', [ev.id_evento]);
                 break; // Detener lote actual si hay caída de conexión
             }
         }

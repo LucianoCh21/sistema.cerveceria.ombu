@@ -1,4 +1,4 @@
-const { getConnection, sql } = require('../config/db');
+const { withTransaction } = require('../config/db');
 const { getNfcSession, setIdempotencyResult, reservarIdempotencia, liberarIdempotencia, consumirNfcSession } = require('../config/redis');
 const tarjetaRepo = require('../repositories/tarjetaRepo');
 const despachoRepo = require('../repositories/despachoRepo');
@@ -106,128 +106,123 @@ class DespachoService {
             throw err;
         }
 
-        const pool = await getConnection();
-        const transaction = new sql.Transaction(pool);
-        await transaction.begin();
+        // 3. Transacción de cobro (READ COMMITTED). withTransaction hace ROLLBACK ante
+        // cualquier error lanzado acá adentro, incluidos los rechazos de negocio.
+        const { barrilActivo, formatoNombre, mlServidos, precioCobrado, volumenLitros, tarjetaActualizada, despachoInsertado } =
+            await withTransaction(async (client) => {
+                // 3a. Validar canilla y barril conectado (FOR UPDATE: bloquea el barril hasta el commit)
+                const barrilActivo = await despachoRepo.getBarrilActivoPorCanilla(client, idCanilla);
+                if (!barrilActivo) {
+                    const err = new Error("La canilla seleccionada no cuenta con un barril conectado activamente o se encuentra cerrada.");
+                    err.codigo = "NO_ACTIVE_BARREL";
+                    err.status = 409;
+                    throw err;
+                }
 
-        try {
-            // 3. Validar canilla y barril conectado
-            const barrilActivo = await despachoRepo.getBarrilActivoPorCanilla(transaction, idCanilla);
-            if (!barrilActivo) {
-                await transaction.rollback();
-                const err = new Error("La canilla seleccionada no cuenta con un barril conectado activamente o se encuentra cerrada.");
-                err.codigo = "NO_ACTIVE_BARREL";
-                err.status = 409;
-                throw err;
-            }
+                // 4. Obtener precio vigente y volumen
+                const datosPrecio = await despachoRepo.getPrecioYFormatoVigente(client, barrilActivo.id_cerveza, formatoId);
+                if (!datosPrecio) {
+                    const err = new Error("Este formato no tiene precio vigente para la cerveza servida.");
+                    err.codigo = "PRICE_NOT_FOUND";
+                    err.status = 409;
+                    throw err;
+                }
 
-            // 4. Obtener precio vigente y volumen
-            const datosPrecio = await despachoRepo.getPrecioYFormatoVigente(transaction, barrilActivo.id_cerveza, formatoId);
-            if (!datosPrecio) {
-                await transaction.rollback();
-                const err = new Error("Este formato no tiene precio vigente para la cerveza servida.");
-                err.codigo = "PRICE_NOT_FOUND";
-                err.status = 409;
-                throw err;
-            }
+                const { nombre: formatoNombre, mililitros: mlServidos, precio } = datosPrecio;
+                const precioCobrado = Number(precio);
+                const volumenLitros = Number(mlServidos) / 1000.0;
 
-            const { nombre: formatoNombre, mililitros: mlServidos, precio } = datosPrecio;
-            const precioCobrado = Number(precio);
-            const volumenLitros = Number(mlServidos) / 1000.0;
+                if (Number(barrilActivo.litros_restantes) < volumenLitros) {
+                    const err = new Error("Stock insuficiente en el barril conectado para servir el volumen solicitado.");
+                    err.codigo = "INSUFFICIENT_STOCK";
+                    err.status = 409;
+                    throw err;
+                }
 
-            if (Number(barrilActivo.litros_restantes) < volumenLitros) {
-                await transaction.rollback();
-                const err = new Error("Stock insuficiente en el barril conectado para servir el volumen solicitado.");
-                err.codigo = "INSUFFICIENT_STOCK";
-                err.status = 409;
-                throw err;
-            }
+                // 5. Débito atómico en tarjeta
+                const tarjetaActualizada = await tarjetaRepo.debitarSaldo(client, idTarjeta, precioCobrado);
+                if (!tarjetaActualizada) {
+                    const err = new Error("Saldo insuficiente en la tarjeta o tarjeta inhabilitada al momento de debitar.");
+                    err.codigo = "INSUFFICIENT_FUNDS";
+                    err.status = 402;
+                    throw err;
+                }
 
-            // 5. Débito atómico en tarjeta
-            const tarjetaActualizada = await tarjetaRepo.debitarSaldo(transaction, idTarjeta, precioCobrado);
-            if (!tarjetaActualizada) {
-                await transaction.rollback();
-                const err = new Error("Saldo insuficiente en la tarjeta o tarjeta inhabilitada al momento de debitar.");
-                err.codigo = "INSUFFICIENT_FUNDS";
-                err.status = 402;
-                throw err;
-            }
-
-            // 6. Descontar litros del barril
-            await despachoRepo.descontarLitrosBarril(transaction, barrilActivo.id_barril, volumenLitros);
-
-            // 7. Insertar registro en tabla Despacho
-            const despachoInsertado = await despachoRepo.insertarDespacho(transaction, {
-                idTarjeta: tarjetaActualizada.id_tarjeta,
-                idCanilla: Number(idCanilla),
-                idBarril: barrilActivo.id_barril,
-                idFormato: formatoId,
-                mlServidos,
-                precioCobrado
-            });
-
-            // 8. Construir evento y guardar en EventoOutbox (F-07)
-            const eventoPayload = {
-                eventId: `evt-${Date.now()}-${despachoInsertado.id_despacho}`,
-                eventType: "DespachoRealizado",
-                occurredAt: despachoInsertado.fecha_hora.toISOString(),
-                version: "1.0",
-                idempotencyKey: idempotencyKey,
-                producer: "modulo-nfc-despachos",
-                data: {
-                    idDespacho: despachoInsertado.id_despacho,
+                // 6. Insertar registro en tabla despacho (antes de descontar: el movimiento
+                // de stock necesita el id_despacho)
+                const despachoInsertado = await despachoRepo.insertarDespacho(client, {
+                    idTarjeta: tarjetaActualizada.id_tarjeta,
                     idCanilla: Number(idCanilla),
                     idBarril: barrilActivo.id_barril,
                     idFormato: formatoId,
-                    volumenLitros: volumenLitros,
-                    mililitros: mlServidos,
-                    formato: formatoNombre,
-                    importeDebitado: precioCobrado,
-                    idTarjeta: tarjetaActualizada.id_tarjeta,
-                    idCliente: tarjetaActualizada.id_cliente || null
-                }
-            };
+                    mlServidos,
+                    precioCobrado
+                });
 
-            await despachoRepo.insertarOutbox(transaction, 'DespachoRealizado', eventoPayload);
+                // 7. Contexto de stock + descuento de litros: el trigger registra el movimiento
+                // como 'Despacho' con su id_despacho y canilla.
+                await despachoRepo.marcarContextoStockDespacho(client, idCanilla, despachoInsertado.id_despacho);
+                await despachoRepo.descontarLitrosBarril(client, barrilActivo.id_barril, volumenLitros);
 
-            // 9. Confirmar transacción (la sesión ya se consumió con GETDEL en el paso 3)
-            await transaction.commit();
-            alConfirmar();
+                // 8. Construir evento y guardar en eventooutbox (F-07)
+                const eventoPayload = {
+                    eventId: `evt-${Date.now()}-${despachoInsertado.id_despacho}`,
+                    eventType: "DespachoRealizado",
+                    occurredAt: despachoInsertado.fecha_hora.toISOString(),
+                    version: "1.0",
+                    idempotencyKey: idempotencyKey,
+                    producer: "modulo-nfc-despachos",
+                    data: {
+                        idDespacho: despachoInsertado.id_despacho,
+                        idCanilla: Number(idCanilla),
+                        idBarril: barrilActivo.id_barril,
+                        idFormato: formatoId,
+                        volumenLitros: volumenLitros,
+                        mililitros: mlServidos,
+                        formato: formatoNombre,
+                        importeDebitado: precioCobrado,
+                        idTarjeta: tarjetaActualizada.id_tarjeta,
+                        idCliente: tarjetaActualizada.id_cliente || null
+                    }
+                };
 
-            // 11. Armar respuesta
-            const clienteNombre = sesion?.cliente_nombre || (tarjetaActualizada.id_cliente ? 'Cliente Ombú' : 'Consumidor Final');
+                await despachoRepo.insertarOutbox(client, 'DespachoRealizado', eventoPayload);
 
-            const responseData = {
-                ok: true,
-                id_despacho: despachoInsertado.id_despacho,
-                id_canilla: Number(idCanilla),
-                id_barril: barrilActivo.id_barril,
-                cerveza: barrilActivo.nombre_cerveza || 'Cerveza Ombú',
-                cliente: clienteNombre,
-                cliente_nombre: clienteNombre,
-                id_formato: formatoId,
-                formato: formatoNombre,
-                volumen_litros: volumenLitros,
-                mililitros_servidos: mlServidos,
-                importe: precioCobrado,
-                importe_cobrado: precioCobrado,
-                importe_debitado: precioCobrado,
-                precio_cobrado: precioCobrado,
-                saldo_restante: Number(tarjetaActualizada.saldo_actual),
-                comprobante_url: `/api/despachos/${despachoInsertado.id_despacho}/comprobante`,
-                evento_outbox_registrado: true,
-                fecha_hora: despachoInsertado.fecha_hora
-            };
+                return { barrilActivo, formatoNombre, mlServidos, precioCobrado, volumenLitros, tarjetaActualizada, despachoInsertado };
+            });
 
-            // 12. Guardar resultado de idempotencia en Redis
-            await setIdempotencyResult(idempotencyKey, responseData, 300);
+        // 9. Transacción confirmada (la sesión ya se consumió con GETDEL en el paso 2b)
+        alConfirmar();
 
-            return responseData;
+        // 11. Armar respuesta
+        const clienteNombre = sesion?.cliente_nombre || (tarjetaActualizada.id_cliente ? 'Cliente Ombú' : 'Consumidor Final');
 
-        } catch (txErr) {
-            try { await transaction.rollback(); } catch (_) {}
-            throw txErr;
-        }
+        const responseData = {
+            ok: true,
+            id_despacho: despachoInsertado.id_despacho,
+            id_canilla: Number(idCanilla),
+            id_barril: barrilActivo.id_barril,
+            cerveza: barrilActivo.nombre_cerveza || 'Cerveza Ombú',
+            cliente: clienteNombre,
+            cliente_nombre: clienteNombre,
+            id_formato: formatoId,
+            formato: formatoNombre,
+            volumen_litros: volumenLitros,
+            mililitros_servidos: mlServidos,
+            importe: precioCobrado,
+            importe_cobrado: precioCobrado,
+            importe_debitado: precioCobrado,
+            precio_cobrado: precioCobrado,
+            saldo_restante: Number(tarjetaActualizada.saldo_actual),
+            comprobante_url: `/api/despachos/${despachoInsertado.id_despacho}/comprobante`,
+            evento_outbox_registrado: true,
+            fecha_hora: despachoInsertado.fecha_hora
+        };
+
+        // 12. Guardar resultado de idempotencia en Redis
+        await setIdempotencyResult(idempotencyKey, responseData, 300);
+
+        return responseData;
     }
 
     async getDespachoDetalle(idDespacho) {

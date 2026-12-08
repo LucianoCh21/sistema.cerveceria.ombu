@@ -8,27 +8,24 @@ const install = (path, exports) => {
     const id = require.resolve(path);
     require.cache[id] = { id, filename: id, loaded: true, exports };
 };
-// Request falso de mssql: devuelve en orden los resultados encolados en estado.resultados.
-const fakeRequest = () => {
-    const req = {
-        input: () => req,
-        query: async () => {
-            estado.queries++;
-            return estado.resultados.shift() || { recordset: [], rowsAffected: [1] };
-        }
-    };
-    return req;
+// Cliente falso de pg: devuelve en orden los resultados encolados en estado.resultados.
+const fakeClient = {
+    query: async () => {
+        estado.queries++;
+        return estado.resultados.shift() || { rows: [], rowCount: 1 };
+    }
 };
 install('../config/db', {
-    getConnection: async () => ({ request: fakeRequest }),
-    sql: {
-        Int: 'Int',
-        ISOLATION_LEVEL: { SERIALIZABLE: 'SERIALIZABLE' },
-        Transaction: class {
-            async begin() { this.isActive = true; }
-            request() { return fakeRequest(); }
-            async commit() { estado.eventos.push('commit'); this.isActive = false; }
-            async rollback() { estado.eventos.push('rollback'); this.isActive = false; }
+    query: (...args) => fakeClient.query(...args),
+    // Igual que el real: COMMIT si fn termina bien, ROLLBACK si lanza.
+    withTransaction: async (fn) => {
+        try {
+            const r = await fn(fakeClient);
+            estado.eventos.push('commit');
+            return r;
+        } catch (e) {
+            estado.eventos.push('rollback');
+            throw e;
         }
     }
 });
@@ -55,8 +52,8 @@ test.beforeEach(() => {
 });
 
 test('conectar barril: invalida stock:muro:resumen después del commit', async () => {
-    // Arrange: canilla libre, barril sin canilla (no 'Conectado' ni 'Agotado') y UPDATE que afecta 1 fila
-    estado.resultados = [{ recordset: [] }, { recordset: [{ estado: 'Retirado', id_canilla: null }] }, { rowsAffected: [1] }];
+    // Arrange: lock de la canilla, canilla libre, barril sin canilla (no 'Conectado' ni 'Agotado') y UPDATE que afecta 1 fila
+    estado.resultados = [{ rows: [{ id_canilla: 8 }] }, { rows: [] }, { rows: [{ estado: 'Retirado', id_canilla: null }] }, { rows: [], rowCount: 1 }];
     const req = { body: { id_barril: 2, id_canilla: 8, id_empleado_conexion: 1 } };
     const res = fakeRes();
     // Act
@@ -66,20 +63,20 @@ test('conectar barril: invalida stock:muro:resumen después del commit', async (
     assert.deepEqual(estado.eventos, ['commit', 'del:stock:muro:resumen']);
 });
 
-test('conectar barril: si la canilla está ocupada no toca la caché', async () => {
-    // Arrange: ya hay un barril conectado en la canilla
-    estado.resultados = [{ recordset: [{ id_barril: 1 }] }];
+test('conectar barril: si la canilla está ocupada responde 409 y no toca la caché', async () => {
+    // Arrange: lock de la canilla; ya hay un barril conectado en ella
+    estado.resultados = [{ rows: [{ id_canilla: 1 }] }, { rows: [{ id_barril: 1 }] }];
     const res = fakeRes();
     // Act
     await conectarBarril({ body: { id_barril: 2, id_canilla: 1, id_empleado_conexion: 1 } }, res);
-    // Assert
-    assert.equal(res.statusCode, 400);
+    // Assert: 409 (conflicto), antes 400
+    assert.equal(res.statusCode, 409);
     assert.deepEqual(estado.eventos, ['rollback']);
 });
 
 test('retirar barril: invalida la caché después del UPDATE', async () => {
     // Arrange: el barril existe y está conectado
-    estado.resultados = [{ recordset: [{ id_barril: 3, estado: 'Conectado' }] }, { rowsAffected: [1] }];
+    estado.resultados = [{ rows: [{ id_barril: 3, estado: 'Conectado' }] }, { rows: [], rowCount: 1 }];
     const res = fakeRes();
     // Act
     await retirarBarril({ params: { id: 3 } }, res);
@@ -90,7 +87,7 @@ test('retirar barril: invalida la caché después del UPDATE', async () => {
 
 test('retirar barril: con Redis caído la operación igual responde 204', async () => {
     // Arrange
-    estado.resultados = [{ recordset: [{ id_barril: 3, estado: 'Conectado' }] }, { rowsAffected: [1] }];
+    estado.resultados = [{ rows: [{ id_barril: 3, estado: 'Conectado' }] }, { rows: [], rowCount: 1 }];
     estado.redisCaido = true;
     const res = fakeRes();
     // Act

@@ -10,26 +10,18 @@ const install = (path, exports) => {
 };
 // Base falsa: responde según la tabla consultada.
 const CANILLAS = { 1: 'Activa', 8: 'Inactiva', 9: 'Mantenimiento' };
-const fakePool = {
-    request: () => {
-        const params = {};
-        const req = {
-            input: (nombre, _tipo, valor) => { params[nombre] = valor; return req; },
-            query: async (texto) => {
-                if (/FROM TarjetaNFC/.test(texto)) {
-                    return { recordset: [{ id_tarjeta: 'A1B2C3D4E5', saldo_actual: 6500, estado_tarjeta: 'Activa', id_cliente: 1, nombre: 'Juan', apellido: 'Pérez' }] };
-                }
-                if (/FROM Canilla/.test(texto)) {
-                    const e = CANILLAS[params.id_canilla];
-                    return { recordset: e ? [{ id_canilla: params.id_canilla, estado: e }] : [] };
-                }
-                return { recordset: [] };
-            }
-        };
-        return req;
+// query(texto, parámetros) de pg: $1 es el id buscado.
+const fakeQuery = async (texto, params = []) => {
+    if (/FROM tarjetanfc/.test(texto)) {
+        return { rows: [{ id_tarjeta: 'A1B2C3D4E5', saldo_actual: 6500, estado_tarjeta: 'Activa', id_cliente: 1, nombre: 'Juan', apellido: 'Pérez' }] };
     }
+    if (/FROM canilla/.test(texto)) {
+        const e = CANILLAS[params[0]];
+        return { rows: e ? [{ id_canilla: params[0], estado: e }] : [] };
+    }
+    return { rows: [] };
 };
-install('../config/db', { getConnection: async () => fakePool, sql: { Int: 'Int', VarChar: () => 'VarChar' } });
+install('../config/db', { query: fakeQuery });
 install('../config/redis', {
     setNfcSession: async (uid, payload) => { estado.sesiones.push(payload); return true; },
     getNfcSession: async () => null

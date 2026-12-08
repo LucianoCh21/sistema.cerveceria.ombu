@@ -22,8 +22,8 @@ describe('AE3 – Pruebas de Estrés Escalonado (200 y 500 peticiones)', () => {
 
     after(async () => {
         try {
-            const { sql } = require('../config/db');
-            await sql.close();
+            const { pool } = require('../config/db');
+            await pool.end();
         } catch (_) {}
     });
 

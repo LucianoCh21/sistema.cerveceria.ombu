@@ -6,7 +6,7 @@ Este módulo gestiona el inventario de barriles en frío, la asignación a las c
 
 ## Arquitectura Implementada
 - **Backend:** Node.js / Express
-- **Base de Datos:** SQL Server 2022 (Docker) - Concurrencia controlada con aislamiento `SERIALIZABLE` y bloqueos `UPDLOCK` (RN-03).
+- **Base de Datos:** PostgreSQL 16 (Docker en local, Supabase en producción) - Concurrencia controlada con `SELECT … FOR UPDATE` e índices únicos parciales (RN-03). Migraciones en `db/postgres/`. Hasta la etapa 2 de la migración se usó SQL Server 2022.
 - **Caché Efímera:** Redis (Docker) - Patrón de degradación controlada implementado para el resumen del Dashboard.
 - **Mensajería Asíncrona:** RabbitMQ (Docker) - Consumidor backend para descuento de stock con validación de idempotencia (RNF-08).
 - **Frontend:** Vanilla JS inyectado dinámicamente con interacción mediante modales personalizados HTML/CSS.
@@ -18,16 +18,13 @@ Asegúrese de tener Docker Desktop iniciado. En la raíz del proyecto, levante l
 \`\`\`bash
 docker compose up -d
 \`\`\`
-*Nota: Esto levantará SQL Server (puerto 1434), Redis y RabbitMQ. Aguarde 15 segundos para que la base de datos inicie por completo.*
+*Nota: Esto levantará PostgreSQL (solo en `127.0.0.1:15432`), Redis, RabbitMQ, la API, el worker y el cliente. La API y el worker esperan a que PostgreSQL esté listo.*
 
 ### 2. Configurar Variables de Entorno
-Dentro de la carpeta `server/`, cree un archivo `.env` configurando las credenciales de conexión:
+Copie `.env.example` a `.env` en la raíz y complete `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` y `POSTGRES_PORT` (la API y el worker de Docker arman la conexión con esos valores). Para correr la API desde el host, complete también `DATABASE_URL` (y `DATABASE_SSL=true` si es Supabase):
 \`\`\`env
-DB_USER="sa"
-DB_PASSWORD="TuPassword123!"
-DB_SERVER="localhost"
-DB_DATABASE="OmbuDB"
-DB_PORT=1434
+DATABASE_URL=postgresql://<USUARIO>:<PASSWORD>@localhost:15432/ombudb
+DATABASE_SSL=false
 \`\`\`
 
 ### 3. Instalar Dependencias e Inicializar Base de Datos
@@ -37,7 +34,7 @@ cd server
 npm install
 npm run init-db
 \`\`\`
-*Este comando creará la base de datos `OmbuDB`, ejecutará el script DDL/DML y poblará las tablas de barriles, canillas y precios.*
+*Este comando corre en orden las migraciones de `db/postgres/` (esquema, stock, seguridad, datos de demo, `search_path` y RLS). No borra nada: se puede correr sobre una base con datos. Con Docker: `docker compose exec api node init-db.js`.*
 
 ### 4. Iniciar el Servidor API y el Consumidor
 En la misma carpeta `server/`, encienda la aplicación:

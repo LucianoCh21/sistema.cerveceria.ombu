@@ -1,5 +1,5 @@
 const amqp = require('amqplib');
-const { getConnection, sql } = require('../config/db');
+const { withTransaction } = require('../config/db');
 const redisExport = require('../config/redis');
 const { ocultarCredenciales } = require('../config/rabbitmq');
 const redisClient = redisExport.client || redisExport.redisClient || redisExport;
@@ -82,64 +82,43 @@ const iniciarConsumidor = async () => {
             try {
                 console.log(`🍺 [stockConsumer] Evento recibido: Despacho #${idDespacho} | Barril #${idBarril}`);
 
-                const pool = await getConnection();
-
-                // Tabla de idempotencia para garantizar semántica exactly-once
-                await pool.request().query(`
-                    IF NOT EXISTS (SELECT * FROM sysobjects WHERE name='DespachoProcesadoStock' AND xtype='U')
-                    CREATE TABLE DespachoProcesadoStock (
-                        id_despacho BIGINT PRIMARY KEY,
-                        fecha_procesado DATETIME DEFAULT GETDATE()
+                // La tabla de idempotencia (despachoprocesadostock) la crea la migración 001.
+                const yaProcesado = await withTransaction(async (client) => {
+                    // 1. Verificación de Idempotencia previa (semántica exactly-once)
+                    const idempotencyCheck = await client.query(
+                        'SELECT 1 FROM despachoprocesadostock WHERE id_despacho = $1',
+                        [idDespacho]
                     );
-                `);
+                    if (idempotencyCheck.rows.length > 0) return true;
 
-                const transaction = new sql.Transaction(pool);
-                await transaction.begin(sql.ISOLATION_LEVEL.READ_COMMITTED);
-
-                try {
-                    const request = new sql.Request(transaction);
-                    request.input('idDespacho', sql.BigInt, idDespacho);
-
-                    // 1. Verificación de Idempotencia previa
-                    const idempotencyCheck = await request.query(
-                        "SELECT 1 FROM DespachoProcesadoStock WHERE id_despacho = @idDespacho"
-                    );
-
-                    if (idempotencyCheck.recordset.length > 0) {
-                        console.log(`[stockConsumer] Despacho #${idDespacho} ya fue procesado previamente. Omitiendo duplicado.`);
-                        await transaction.commit();
-                        channel.ack(msg);
-                        return;
-                    }
-
-                    // 2. F-01: Actualizar el estado de la Canilla a 'Sin Stock' haciendo JOIN con Barril donde b.id_barril = @idBarril AND b.estado = 'Agotado'
+                    // 2. F-01: Actualizar el estado de la Canilla a 'Sin Stock' si el barril quedó 'Agotado'.
                     // NOTA: El descuento físico de litros ya fue aplicado atómicamente por el controlador/servicio de Despacho.
                     if (idBarril) {
-                        request.input('idBarril', sql.Int, idBarril);
-                        await request.query(`
-                            UPDATE c
-                            SET c.estado = 'Sin Stock'
-                            FROM Canilla c
-                            INNER JOIN Barril b ON c.id_canilla = b.id_canilla
-                            WHERE b.id_barril = @idBarril AND b.estado = 'Agotado'
-                        `);
+                        await client.query(`
+                            UPDATE canilla c
+                            SET estado = 'Sin Stock'
+                            FROM barril b
+                            WHERE c.id_canilla = b.id_canilla
+                              AND b.id_barril = $1 AND b.estado = 'Agotado'
+                        `, [idBarril]);
                     }
 
                     // 3. Registrar despacho en tabla de idempotencia
-                    await request.query("INSERT INTO DespachoProcesadoStock (id_despacho) VALUES (@idDespacho)");
+                    await client.query('INSERT INTO despachoprocesadostock (id_despacho) VALUES ($1)', [idDespacho]);
+                    return false;
+                });
 
-                    await transaction.commit();
-
-                    // 4. Invalidar caché caliente en Redis
-                    await redisClient.del('stock:muro:resumen');
-
-                    // Confirmar procesamiento exitoso
+                if (yaProcesado) {
+                    console.log(`[stockConsumer] Despacho #${idDespacho} ya fue procesado previamente. Omitiendo duplicado.`);
                     channel.ack(msg);
-
-                } catch (txError) {
-                    try { await transaction.rollback(); } catch (_) {}
-                    throw txError;
+                    return;
                 }
+
+                // 4. Invalidar caché caliente en Redis
+                await redisClient.del('stock:muro:resumen');
+
+                // Confirmar procesamiento exitoso
+                channel.ack(msg);
 
             } catch (error) {
                 console.error(`[stockConsumer] Error al procesar mensaje (Despacho #${idDespacho}):`, error.message);
