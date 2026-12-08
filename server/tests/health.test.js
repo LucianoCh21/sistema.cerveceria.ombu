@@ -24,13 +24,13 @@ describe('Fase 4 (F-09 & F-18) - Health Check Endpoint y Exportación Limpia de 
             const data = await res.json();
             assert.equal(typeof data.ok, 'boolean', 'El atributo ok debe ser un booleano');
             assert.ok(data.servicios, 'Debe incluir el objeto de servicios');
-            assert.ok(['ok', 'caido'].includes(data.servicios.sqlserver), 'sqlserver debe ser ok o caido');
+            assert.ok(['ok', 'caido'].includes(data.servicios.postgres), 'postgres debe ser ok o caido');
             assert.ok(['ok', 'caido'].includes(data.servicios.redis), 'redis debe ser ok o caido');
             assert.ok(['ok', 'caido'].includes(data.servicios.rabbitmq), 'rabbitmq debe ser ok o caido');
 
             if (res.status === 200) {
                 assert.equal(data.ok, true);
-                assert.equal(data.servicios.sqlserver, 'ok');
+                assert.equal(data.servicios.postgres, 'ok');
                 assert.equal(data.servicios.redis, 'ok');
                 assert.equal(data.servicios.rabbitmq, 'ok');
             } else {

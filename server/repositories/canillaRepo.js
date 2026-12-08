@@ -1,15 +1,12 @@
-const { getConnection, sql } = require('../config/db');
+const { query } = require('../config/db');
 
 /**
- * Repositorio de Canillas (OmbuDB)
+ * Repositorio de Canillas (OmbuDB, PostgreSQL)
  */
 class CanillaRepository {
     async findById(idCanilla) {
-        const pool = await getConnection();
-        const result = await pool.request()
-            .input('id_canilla', sql.Int, idCanilla)
-            .query('SELECT id_canilla, estado FROM Canilla WHERE id_canilla = @id_canilla');
-        return result.recordset[0] || null;
+        const result = await query('SELECT id_canilla, estado FROM canilla WHERE id_canilla = $1', [idCanilla]);
+        return result.rows[0] || null;
     }
 }
 

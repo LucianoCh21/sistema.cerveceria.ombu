@@ -5,7 +5,7 @@ const express = require('express');
 const cors = require('cors');
 const amqp = require('amqplib');
 const Redis = require('ioredis');
-const { getConnection } = require('./config/db');
+const { ping: pingBaseDeDatos } = require('./config/db');
 const { getRedisClient } = require('./config/redis');
 
 const canillaRoutes = require('./routes/canillaRoutes');
@@ -40,24 +40,30 @@ app.use((req, res, next) => {
     next();
 });
 
-// F-09: Endpoint GET /api/health con verificación activa de dependencias (SQL Server, Redis y RabbitMQ)
-app.get('/api/health', async (req, res) => {
-    let sqlserverStatus = 'ok';
-    let redisStatus = 'ok';
-    let rabbitmqStatus = 'ok';
+// F-09: Endpoint GET /api/health con verificación activa de dependencias (PostgreSQL, Redis y RabbitMQ)
+// Las tres verificaciones corren en paralelo y cada una tiene su propio límite de tiempo:
+// si una dependencia está caída se informa solo esa, y la respuesta (503) llega en ~5 s como máximo.
+const TIMEOUT_HEALTH_DB_MS = 5000;
+const TIMEOUT_HEALTH_RABBIT_MS = 1500;
 
-    // 1. Verificación de SQL Server (SELECT 1)
+const conTimeout = (promesa, ms, nombre) => {
+    let temporizador;
+    const limite = new Promise((_, reject) => {
+        temporizador = setTimeout(() => reject(new Error(`Timeout ${nombre}`)), ms);
+    });
+    return Promise.race([promesa, limite]).finally(() => clearTimeout(temporizador));
+};
+
+const verificarPostgres = async () => {
     try {
-        const pool = await Promise.race([
-            getConnection(),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout SQL Server')), 1500))
-        ]);
-        await pool.request().query('SELECT 1');
+        await conTimeout(pingBaseDeDatos(), TIMEOUT_HEALTH_DB_MS, 'PostgreSQL');
+        return 'ok';
     } catch (err) {
-        sqlserverStatus = 'caido';
+        return 'caido';
     }
+};
 
-    // 2. Verificación de Redis (PING)
+const verificarRedis = async () => {
     try {
         const redisHost = process.env.REDIS_HOST || 'localhost';
         const redisPort = parseInt(process.env.REDIS_PORT || '6379', 10);
@@ -65,51 +71,64 @@ app.get('/api/health', async (req, res) => {
 
         if (singletonClient.status === 'ready') {
             const pong = await singletonClient.ping();
-            if (pong !== 'PONG') redisStatus = 'caido';
-        } else {
-            // Sonda rápida sin reintentos infinitos para no colgar el event loop ante desconexiones
-            const tempRedis = new Redis({
-                host: redisHost,
-                port: redisPort,
-                password: process.env.REDIS_PASSWORD || undefined,
-                connectTimeout: 1000,
-                maxRetriesPerRequest: 0,
-                retryStrategy: () => null,
-                lazyConnect: true
-            });
-            try {
-                await tempRedis.connect();
-                const pong = await tempRedis.ping();
-                if (pong !== 'PONG') redisStatus = 'caido';
-                tempRedis.disconnect(false);
-            } catch (_) {
-                tempRedis.disconnect(false);
-                redisStatus = 'caido';
-            }
+            return pong === 'PONG' ? 'ok' : 'caido';
+        }
+        // Sonda rápida sin reintentos infinitos para no colgar el event loop ante desconexiones
+        const tempRedis = new Redis({
+            host: redisHost,
+            port: redisPort,
+            password: process.env.REDIS_PASSWORD || undefined,
+            connectTimeout: 1000,
+            maxRetriesPerRequest: 0,
+            retryStrategy: () => null,
+            lazyConnect: true
+        });
+        try {
+            await tempRedis.connect();
+            const pong = await tempRedis.ping();
+            return pong === 'PONG' ? 'ok' : 'caido';
+        } catch (_) {
+            return 'caido';
+        } finally {
+            tempRedis.disconnect(false);
         }
     } catch (err) {
-        redisStatus = 'caido';
+        return 'caido';
     }
+};
 
-    // 3. Verificación de RabbitMQ (AMQP Ping/Connect)
+const verificarRabbitmq = async () => {
     try {
         const rabbitUrl = process.env.RABBITMQ_URL || 'amqp://guest:guest@localhost:5672';
-        const conn = await Promise.race([
-            amqp.connect(rabbitUrl),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout RabbitMQ')), 1500))
-        ]);
-        await conn.close();
+        const conexion = amqp.connect(rabbitUrl);
+        try {
+            const conn = await conTimeout(conexion, TIMEOUT_HEALTH_RABBIT_MS, 'RabbitMQ');
+            await conn.close();
+            return 'ok';
+        } catch (err) {
+            // Si la conexión llega después del timeout, se cierra para no dejarla abierta.
+            conexion.then((conn) => conn.close()).catch(() => {});
+            return 'caido';
+        }
     } catch (err) {
-        rabbitmqStatus = 'caido';
+        return 'caido';
     }
+};
 
-    const todoOk = sqlserverStatus === 'ok' && redisStatus === 'ok' && rabbitmqStatus === 'ok';
+app.get('/api/health', async (req, res) => {
+    const [postgresStatus, redisStatus, rabbitmqStatus] = await Promise.all([
+        verificarPostgres(),
+        verificarRedis(),
+        verificarRabbitmq()
+    ]);
+
+    const todoOk = postgresStatus === 'ok' && redisStatus === 'ok' && rabbitmqStatus === 'ok';
     const statusCode = todoOk ? 200 : 503;
 
     return res.status(statusCode).json({
         ok: todoOk,
         servicios: {
-            sqlserver: sqlserverStatus,
+            postgres: postgresStatus,
             redis: redisStatus,
             rabbitmq: rabbitmqStatus
         }

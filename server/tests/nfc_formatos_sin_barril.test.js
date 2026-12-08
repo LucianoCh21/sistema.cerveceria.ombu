@@ -13,26 +13,19 @@ const PRECIOS = [
     { id: 1, nombre: 'Media Pinta', ml: 250, precio: 1950, icon: 'x', id_cerveza: 1 },
     { id: 1, nombre: 'Media Pinta', ml: 250, precio: 2200, icon: 'x', id_cerveza: 2 }
 ];
-const fakePool = {
-    request: () => {
-        const params = {};
-        const req = {
-            input: (nombre, _tipo, valor) => { params[nombre] = valor; return req; },
-            query: async (texto) => {
-                if (/FROM Canilla c/.test(texto)) {
-                    const c = CANILLAS[params.id_canilla];
-                    return { recordset: c ? [c] : [] };
-                }
-                if (/FROM FormatoServicio/.test(texto)) {
-                    return { recordset: params.id_cerveza ? PRECIOS.filter(p => p.id_cerveza === params.id_cerveza) : PRECIOS };
-                }
-                return { recordset: [] };
-            }
-        };
-        return req;
+// query(texto, parámetros) de pg: en la consulta de canilla $1 es id_canilla;
+// en la de precios, $1 es id_cerveza (si hay filtro).
+const fakeQuery = async (texto, params = []) => {
+    if (/FROM canilla c/.test(texto)) {
+        const c = CANILLAS[params[0]];
+        return { rows: c ? [c] : [] };
     }
+    if (/FROM formatoservicio/.test(texto)) {
+        return { rows: params.length ? PRECIOS.filter(p => p.id_cerveza === params[0]) : PRECIOS };
+    }
+    return { rows: [] };
 };
-install('../config/db', { getConnection: async () => fakePool, sql: { Int: 'Int', VarChar: () => 'VarChar', BigInt: 'BigInt', Decimal: () => 'Decimal' } });
+install('../config/db', { query: fakeQuery });
 install('../config/redis', { setNfcSession: async () => true, getNfcSession: async () => null });
 const { getFormatosYPrecios } = require('../controllers/nfcController');
 

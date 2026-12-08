@@ -1,134 +1,59 @@
 #!/usr/bin/env node
-const fs = require('fs');
-const path = require('path');
-const { getConnection, dbConfig, sql } = require('./config/db');
+/**
+ * Inicialización de la base PostgreSQL de Cervecería Ombú.
+ *
+ * Corre en orden las migraciones de db/postgres/ (001 → 005 → 090) contra DATABASE_URL.
+ * NO es destructivo: los scripts son re-ejecutables (CREATE ... IF NOT EXISTS,
+ * ON CONFLICT DO NOTHING), no borran tablas ni datos y se pueden correr sobre una
+ * base que ya tiene datos.
+ *
+ * Uso: node init-db.js   (o: npm run init-db)
+ * El flag --force de la versión de SQL Server ya no hace falta; se acepta y se ignora
+ * para no romper scripts que todavía lo pasan (deploy/levantar.sh).
+ */
+const { pool, dbConfig } = require('./config/db');
+const { aplicarMigraciones, encontrarCarpeta } = require('./db/migraciones');
 
-// F-10: Validación de seguridad preventiva para evitar destrucción accidental de datos
-const hasForceFlag = process.argv.includes('--force');
-const isProduction = process.env.NODE_ENV === 'production';
-
-if (!hasForceFlag && !isProduction) {
-    console.error('========================================================');
-    console.error('⚠️  [ADVERTENCIA DE SEGURIDAD - F-10]');
-    console.error('Este script destruirá todas las tablas, restricciones y datos de OmbuDB.');
-    console.error('Para confirmar la ejecución destructiva, debe incluir el argumento --force:');
-    console.error('   node init-db.js --force');
-    console.error('   (o: npm run init-db -- --force)');
-    console.error('========================================================');
-    process.exit(1);
-}
+const describirDestino = () => {
+    try {
+        const url = new URL(dbConfig.connectionString);
+        return `${url.hostname}:${url.port || 5432}${url.pathname}`; // sin usuario ni contraseña
+    } catch (_) {
+        return '(variables PG* / valores por defecto)';
+    }
+};
 
 async function initDatabase() {
     console.log('========================================================');
-    console.log('🍺 Carga e Inicialización de Base de Datos - OmbuDB');
+    console.log('🍺 Migraciones PostgreSQL - Cervecería Ombú');
     console.log('========================================================');
 
-    // 1. Buscar el script SQL unificado o corregido más reciente
-    const candidatePaths = [
-        path.join(__dirname, 'db/schema.sql'),
-        path.join(__dirname, 'Script_BaseDatos_CerveceriaOmbu_CORREGIDO.sql'),
-        path.join(__dirname, '../FACULTAD/scripts base de datos/Script_BaseDatos_CerveceriaOmbu_CORREGIDO.sql'),
-        path.join(__dirname, '../scripts base de datos/Script_BaseDatos_CerveceriaOmbu_CORREGIDO.sql')
-    ];
-
-    let sqlScriptPath = candidatePaths.find(p => fs.existsSync(p));
-
-    if (!sqlScriptPath) {
-        console.error('❌ No se encontró ningún archivo de esquema SQL.');
-        console.error('Buscado en:', candidatePaths);
+    const dir = encontrarCarpeta();
+    if (!dir) {
+        console.error('❌ No se encontró db/postgres/ (en Docker se monta en /db/postgres).');
         process.exit(1);
     }
+    console.log(`📄 Migraciones: ${dir}`);
+    console.log(`🔌 Base: ${describirDestino()} (SSL: ${dbConfig.ssl ? 'sí' : 'no'})`);
 
-    console.log(`📄 Script detectado: ${sqlScriptPath}`);
-
+    const client = await pool.connect();
     try {
-        // Conexión previa a 'master' para crear OmbuDB en instalaciones limpias
-        const masterConfig = { ...dbConfig, database: 'master' };
-        console.log(`🔌 Conectando a SQL Server (${masterConfig.server}:${masterConfig.port}) para verificar base OmbuDB...`);
-        const masterPool = await sql.connect(masterConfig);
-        await masterPool.request().query(`
-            IF NOT EXISTS (SELECT name FROM sys.databases WHERE name = N'OmbuDB')
-            BEGIN
-                CREATE DATABASE [OmbuDB];
-            END
-        `);
-        await masterPool.close();
-        console.log('✅ Base de datos OmbuDB asegurada en el servidor.');
+        const archivos = await aplicarMigraciones(client, { dir, log: (linea) => console.log(`   ${linea}`) });
+        console.log(`\n🎉 ${archivos.length} migraciones aplicadas.`);
 
-        const pool = await getConnection();
-        console.log('✅ Conexión establecida con SQL Server (OmbuDB).');
-
-        // 2. Limpieza de tablas y foreign keys existentes
-        console.log('🧹 Limpiando restricciones y tablas previas en OmbuDB...');
-        await pool.request().query(`
-            DECLARE @sql NVARCHAR(MAX) = N'';
-            SELECT @sql += N'ALTER TABLE ' + QUOTENAME(OBJECT_SCHEMA_NAME(parent_object_id))
-                + '.' + QUOTENAME(OBJECT_NAME(parent_object_id)) 
-                + ' DROP CONSTRAINT ' + QUOTENAME(name) + ';'
-            FROM sys.foreign_keys;
-            EXEC sp_executesql @sql;
-        `);
-
-        await pool.request().query(`
-            DECLARE @sql NVARCHAR(MAX) = N'';
-            SELECT @sql += N'DROP TABLE ' + QUOTENAME(TABLE_SCHEMA) + '.' + QUOTENAME(TABLE_NAME) + ';'
-            FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE';
-            EXEC sp_executesql @sql;
-        `);
-        console.log('✅ Esquema previo limpiado.');
-
-        // 3. Ejecución del script por lotes (batches delimitados por GO)
-        console.log('🚀 Ejecutando script de estructura y datos históricos...');
-        const scriptContent = fs.readFileSync(sqlScriptPath, 'utf8');
-        const batches = scriptContent.split(/^GO\s*$/gmi);
-
-        let ok = 0;
-        let errors = 0;
-
-        for (let i = 0; i < batches.length; i++) {
-            const batch = batches[i].trim();
-            if (!batch) continue;
-            // Omitir directivas de creación de base si ya estamos conectados a OmbuDB
-            if (batch.toUpperCase().includes('CREATE DATABASE [OMBUDB]') || batch.trim() === 'USE [OmbuDB]') {
-                continue;
-            }
-            try {
-                await pool.request().batch(batch);
-                ok++;
-            } catch (err) {
-                console.error(`⚠️ Error en lote ${i}:`, err.message);
-                errors++;
-            }
+        console.log('\n📊 Filas por tabla:');
+        const tablas = ['canilla', 'barril', 'cerveza', 'tarjetanfc', 'despacho', 'recarga', 'movimientostockbarril', 'rol', 'permiso'];
+        for (const tabla of tablas) {
+            const res = await client.query(`SELECT count(*)::int AS total FROM ${tabla}`);
+            console.log(`   - ${tabla.padEnd(22)}: ${res.rows[0].total}`);
         }
-
-        console.log(`\n🎉 Carga finalizada: ${ok} lotes ejecutados con éxito (${errors} errores).`);
-
-        // 4. Verificación de volumetría
-        console.log('\n📊 Estado de tablas en OmbuDB:');
-        const tables = [
-            'Proveedor', 'EstiloCerveza', 'Cerveza', 'FormatoServicio', 
-            'PrecioCerveza', 'Empleado', 'Canilla', 'Barril', 
-            'Cliente', 'TarjetaNFC', 'Recarga', 'Despacho', 'EventoOutbox'
-        ];
-        
-        for (const t of tables) {
-            try {
-                const res = await pool.request().query(`SELECT count(*) as total FROM [${t}]`);
-                console.log(`   - ${t.padEnd(16)}: ${res.recordset[0].total} registros`);
-            } catch (e) {
-                console.log(`   - ${t.padEnd(16)}: (No encontrada)`);
-            }
-        }
-
-        console.log('\n========================================================');
-        console.log('✅ Base de datos OmbuDB lista para ser consumida.');
-        console.log('========================================================');
-        process.exit(0);
-
+        console.log('\n✅ Base lista.');
     } catch (err) {
-        console.error('\n❌ Error fatal al conectar o inicializar:', err.message);
-        console.error('Recordá levantar el contenedor con: sudo docker start sqlserver');
-        process.exit(1);
+        console.error('\n❌ Error aplicando migraciones:', err.message);
+        process.exitCode = 1;
+    } finally {
+        client.release();
+        await pool.end();
     }
 }
 
