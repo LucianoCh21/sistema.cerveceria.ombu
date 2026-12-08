@@ -4,6 +4,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 let estado;
+// El despacho devuelve un enlace firmado al comprobante (services/comprobanteFirma.js).
+process.env.COMPROBANTE_SECRET = 'secreto-de-prueba-comprobante-0123456789';
 const install = (path, exports) => {
     const id = require.resolve(path);
     require.cache[id] = { id, filename: id, loaded: true, exports };

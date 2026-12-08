@@ -16,6 +16,13 @@
 const { describe, it, after } = require('node:test');
 const assert = require('node:assert/strict');
 const request = require('supertest');
+// Etapa 3: las rutas exigen JWT. Se firma un token de Admin de prueba con un secreto de prueba.
+process.env.JWT_SECRET = process.env.JWT_SECRET || 'jwt-ae3-0123456789-0123456789-0123456789';
+process.env.COMPROBANTE_SECRET = process.env.COMPROBANTE_SECRET || 'comprobante-ae3-0123456789-0123456789-01';
+const TOKEN_ADMIN_E3 = require('../services/authService').emitirAccessToken(
+    { id_usuario: 1, nombre: 'Admin test', rol: 'Admin', id_empleado: 1 },
+    ['barriles.operar', 'stock.ver', 'stock.ajustar', 'tarjetas.recargar', 'usuarios.gestionar']
+);
 const app = require('../index');
 
 describe('AE3 – Pruebas de Estrés Escalonado (200 y 500 peticiones)', () => {
@@ -34,7 +41,7 @@ describe('AE3 – Pruebas de Estrés Escalonado (200 y 500 peticiones)', () => {
         // ARRANGE
         const CANTIDAD = 200;
         const promesas = Array.from({ length: CANTIDAD }, () => 
-            request(app).get('/api/canillas')
+            request(app).get('/api/canillas').set('Authorization', `Bearer ${TOKEN_ADMIN_E3}`)
         );
         const tInicio = performance.now();
 
@@ -74,7 +81,7 @@ describe('AE3 – Pruebas de Estrés Escalonado (200 y 500 peticiones)', () => {
         // ARRANGE
         const CANTIDAD = 500;
         const promesas = Array.from({ length: CANTIDAD }, () => 
-            request(app).get('/api/canillas')
+            request(app).get('/api/canillas').set('Authorization', `Bearer ${TOKEN_ADMIN_E3}`)
         );
         const tInicio = performance.now();
 

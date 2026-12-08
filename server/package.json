@@ -10,7 +10,8 @@
     "test": "node --test --experimental-test-coverage tests/",
     "test:unit": "node run-unit-tests.js",
     "lint": "eslint .",
-    "test:integracion": "node --test --test-reporter=spec tests/integracion_pg.test.js"
+    "test:integracion": "node --test --test-reporter=spec tests/integracion_pg.test.js",
+    "crear-usuario": "node scripts/crearUsuario.js"
   },
   "repository": {
     "type": "git",
@@ -26,10 +27,14 @@
   "homepage": "https://github.com/LucianoCh21/sistema.cerveceria.ombu#readme",
   "dependencies": {
     "amqplib": "^2.0.1",
+    "bcryptjs": "^3.0.3",
+    "cookie-parser": "^1.4.7",
     "cors": "^2.8.6",
     "dotenv": "^18.0.3",
     "express": "^5.2.1",
+    "express-rate-limit": "^8.7.5",
     "ioredis": "^6.0.0",
+    "jsonwebtoken": "^9.0.3",
     "pdfkit": "^0.20.2",
     "pg": "^8.23.1"
   },

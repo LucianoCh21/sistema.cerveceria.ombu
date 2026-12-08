@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Genera un deploy/.env NUEVO para la VM (contraseñas y tokens propios, distintos del local).
+# Genera un deploy/.env NUEVO para la VM (contraseñas y secretos propios, distintos del local).
 # Se guarda en deploy/runtime/vm.env, que .gitignore excluye. Nunca se commitea.
 #   ./deploy/generar_env_vm.sh <FQDN> <ACME_EMAIL>
 set -euo pipefail
@@ -24,7 +24,7 @@ sed -e "s|^SITE_ADDRESS=.*|SITE_ADDRESS=${FQDN}|" \
     -e "s|^BASIC_AUTH_PASSWORD=.*|BASIC_AUTH_PASSWORD=$(R 9)|" \
     -e "s|^DB_PASSWORD=.*|DB_PASSWORD=Ombu-$(R 12)-X9|" \
     -e "s|^RABBITMQ_PASS=.*|RABBITMQ_PASS=$(R 16)|" \
-    -e "s|^ADMIN_TOKEN=.*|ADMIN_TOKEN=adm-$(R 24)|" \
-    -e "s|^TERMINAL_TOKEN=.*|TERMINAL_TOKEN=term-$(R 24)|" \
+    -e "s|^JWT_SECRET=.*|JWT_SECRET=$(R 32)|" \
+    -e "s|^COMPROBANTE_SECRET=.*|COMPROBANTE_SECRET=$(R 32)|" \
     "$RAIZ/deploy/.env.deploy.example" > "$SALIDA"
 echo "OK: $SALIDA generado (permisos 600). No se imprimen los valores."

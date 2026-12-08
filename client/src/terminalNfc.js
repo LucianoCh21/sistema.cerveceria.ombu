@@ -6,10 +6,9 @@
  */
 
 const API_BASE = (window.OMBU_CONFIG && window.OMBU_CONFIG.API_BASE) || 'http://localhost:3000/api';
-const TERMINAL_TOKEN = (window.OMBU_CONFIG && window.OMBU_CONFIG.TERMINAL_TOKEN) || 'terminal-secret-token-ombu';
-const AUTH_HEADERS = {
-    'Authorization': `Bearer ${TERMINAL_TOKEN}`
-};
+// Etapa 3: la terminal hace login con su usuario de rol Terminal; los pedidos usan esa sesión
+// (src/api/auth.js). Ya no hay un token fijo en el navegador.
+const apiFetch = (url, opciones) => window.OmbuAuth.fetch(url, opciones);
 
 // F-11: Diccionario amigable para el cliente (sin jerga técnica ni códigos de servidor)
 const MENSAJES = {
@@ -66,9 +65,9 @@ const terminalState = {
 /**
  * Inicialización de la Terminal NFC
  */
-async function inicializarTerminalNFC() {
+function inicializarTerminalNFC() {
     asignarEventosNFC();
-    await cargarDatosDesdeServidor();
+    // Los datos se cargan al entrar a la vista (requiere la sesión de la terminal).
 }
 
 /**
@@ -77,7 +76,7 @@ async function inicializarTerminalNFC() {
 async function cargarDatosDesdeServidor() {
     try {
         // 1. Cargar canillas reales desde SQL Server
-        const resCanillas = await fetch(`${API_BASE}/canillas`);
+        const resCanillas = await apiFetch(`${API_BASE}/canillas`);
         if (resCanillas.ok) {
             terminalState.canillas = await resCanillas.json();
             // Buscar la primera canilla con barril conectado y activa
@@ -87,19 +86,8 @@ async function cargarDatosDesdeServidor() {
             }
         }
 
-        // 2. Cargar tarjetas NFC reales desde OmbuDB
-        const resTarjetas = await fetch(`${API_BASE}/nfc/tarjetas`, {
-            headers: { ...AUTH_HEADERS }
-        });
-        if (resTarjetas.ok) {
-            const dataTarjetas = await resTarjetas.json();
-            terminalState.tarjetas = dataTarjetas.data || [];
-            if (!terminalState.tarjetaSeleccionada && terminalState.tarjetas.length > 0) {
-                terminalState.tarjetaSeleccionada = terminalState.tarjetas[0].uid;
-                const inputCustom = document.getElementById('input-nfc-custom');
-                if (inputCustom) inputCustom.value = terminalState.tarjetaSeleccionada;
-            }
-        }
+        // 2. Tarjetas: la terminal NO lista las tarjetas emitidas (requiere tarjetas.recargar).
+        //    El UID se escribe o se pega, como si lo leyera el lector NFC.
 
         // 3. Cargar formatos y precios vigentes para la canilla seleccionada
         if (terminalState.canillaSeleccionada) {
@@ -119,9 +107,7 @@ async function cargarDatosDesdeServidor() {
 async function cargarFormatosCanilla(idCanilla) {
     if (!idCanilla) return;
     try {
-        const res = await fetch(`${API_BASE}/nfc/formatos?id_canilla=${idCanilla}`, {
-            headers: { ...AUTH_HEADERS }
-        });
+        const res = await apiFetch(`${API_BASE}/nfc/formatos?id_canilla=${idCanilla}`);
         if (res.ok) {
             const data = await res.json();
             terminalState.formatos = data.formatos || [];
@@ -310,7 +296,8 @@ function asignarEventosNFC() {
 
     document.getElementById('btn-descargar-pdf').addEventListener('click', () => {
         if (modal.open && terminalState.ultimoDespacho) {
-            window.ComprobanteManager.descargarArchivo(terminalState.ultimoDespacho.id_despacho);
+            // Enlace firmado por el servidor (vence en 15 min): no requiere token.
+            window.ComprobanteManager.descargarArchivo(terminalState.ultimoDespacho.id_despacho, terminalState.ultimoDespacho.comprobante_url);
         }
     });
 }
@@ -328,11 +315,10 @@ async function ejecutarTapNFC(idTarjeta, idCanilla) {
     }
 
     try {
-        const response = await fetch(`${API_BASE}/nfc/autenticar`, {
+        const response = await apiFetch(`${API_BASE}/nfc/autenticar`, {
             method: 'POST',
-            headers: { 
-                'Content-Type': 'application/json',
-                ...AUTH_HEADERS
+            headers: {
+                'Content-Type': 'application/json'
             },
             body: JSON.stringify({
                 id_tarjeta: idTarjeta,
@@ -506,12 +492,11 @@ async function ejecutarDespacho() {
     if (animationBox) animationBox.style.display = 'flex';
 
     try {
-        const response = await fetch(`${API_BASE}/despachos`, {
+        const response = await apiFetch(`${API_BASE}/despachos`, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
-                'Idempotency-Key': idempotencyKey,
-                ...AUTH_HEADERS
+                'Idempotency-Key': idempotencyKey
             },
             body: JSON.stringify({
                 id_tarjeta: sesionActiva.id_tarjeta,
@@ -547,19 +532,13 @@ async function ejecutarDespacho() {
 }
 
 async function refrescarDatosTrasDespacho() {
-    const totalConfirmados = terminalState.despachosConfirmados.size;
     try {
-        const resTarjetas = await fetch(API_BASE + '/nfc/tarjetas', {
-            headers: AUTH_HEADERS
-        });
-        if (resTarjetas.ok) {
-            const data = await resTarjetas.json();
-            if (totalConfirmados === terminalState.despachosConfirmados.size) {
-                terminalState.tarjetas = data.data || [];
-                renderizarTarjetasPreset();
-            }
+        // Refresca los litros de las canillas (la terminal no tiene acceso al dashboard de stock).
+        const resCanillas = await apiFetch(`${API_BASE}/canillas`);
+        if (resCanillas.ok) {
+            terminalState.canillas = await resCanillas.json();
+            renderizarCanillas();
         }
-        await window.dashboardStock?.cargarStock();
     } catch (error) {
         console.error('Error al actualizar datos tras el servido:', error);
     }

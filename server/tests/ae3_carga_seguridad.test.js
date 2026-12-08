@@ -16,6 +16,13 @@
 const { describe, it, after } = require('node:test');
 const assert = require('node:assert/strict');
 const request = require('supertest');
+// Etapa 3: las rutas exigen JWT. Se firma un token de Admin de prueba con un secreto de prueba.
+process.env.JWT_SECRET = process.env.JWT_SECRET || 'jwt-ae3-0123456789-0123456789-0123456789';
+process.env.COMPROBANTE_SECRET = process.env.COMPROBANTE_SECRET || 'comprobante-ae3-0123456789-0123456789-01';
+const TOKEN_ADMIN_E3 = require('../services/authService').emitirAccessToken(
+    { id_usuario: 1, nombre: 'Admin test', rol: 'Admin', id_empleado: 1 },
+    ['barriles.operar', 'stock.ver', 'stock.ajustar', 'tarjetas.recargar', 'usuarios.gestionar']
+);
 const app = require('../index');
 
 describe('AE3 – Batería de Pruebas: Carga Concurrente y Blindaje de Endpoints', () => {
@@ -35,7 +42,7 @@ describe('AE3 – Batería de Pruebas: Carga Concurrente y Blindaje de Endpoints
         // ARRANGE
         const CANTIDAD_PETICIONES = 20;
         const promesasPeticiones = Array.from({ length: CANTIDAD_PETICIONES }, () => 
-            request(app).get('/api/canillas')
+            request(app).get('/api/canillas').set('Authorization', `Bearer ${TOKEN_ADMIN_E3}`)
         );
         const tiempoInicio = performance.now();
 
@@ -71,7 +78,7 @@ describe('AE3 – Batería de Pruebas: Carga Concurrente y Blindaje de Endpoints
     // ─────────────────────────────────────────────────────────────────
     it('Test 2 – Sanitización y Error 400: debe rechazar payload malicioso con HTTP 400 y NUNCA devolver 500', async () => {
         // ARRANGE
-        const tokenAdmin = process.env.ADMIN_TOKEN || 'admin-secret-token-ombu';
+        const tokenAdmin = TOKEN_ADMIN_E3;
         const payloadMalicioso = {
             numero: "<script>alert('XSS_ATTACK_PAYLOAD')</script>",
             estado: "Activa'; DROP TABLE Canilla;--"
@@ -100,7 +107,7 @@ describe('AE3 – Batería de Pruebas: Carga Concurrente y Blindaje de Endpoints
         const endpoint = '/api/canillas';
 
         // ACT
-        const res = await request(app).get(endpoint);
+        const res = await request(app).get(endpoint).set('Authorization', `Bearer ${TOKEN_ADMIN_E3}`);
 
         // ASSERT
         assert.equal(res.status, 200, 'El endpoint seguro de consulta debe responder HTTP 200');

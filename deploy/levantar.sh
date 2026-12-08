@@ -62,9 +62,13 @@ if grep -q $'\r' "$ENV_FILE"; then
     error "$ENV_FILE tiene fin de línea de Windows (CRLF). Corregilo con: sed -i 's/\r\$//' $ENV_FILE"
 fi
 set -a; . "./$ENV_FILE"; set +a
-for v in DB_PASSWORD RABBITMQ_USER RABBITMQ_PASS ADMIN_TOKEN TERMINAL_TOKEN BASIC_AUTH_USER BASIC_AUTH_PASSWORD; do
+for v in DB_PASSWORD RABBITMQ_USER RABBITMQ_PASS JWT_SECRET COMPROBANTE_SECRET BASIC_AUTH_USER BASIC_AUTH_PASSWORD; do
     [ -n "${!v:-}" ] || error "La variable $v está vacía en $ENV_FILE."
 done
+# Etapa 3: la API no arranca sin estos secretos (mín. 32 caracteres y distintos entre sí).
+[ "${#JWT_SECRET}" -ge 32 ] && [ "${#COMPROBANTE_SECRET}" -ge 32 ] \
+    || error "JWT_SECRET y COMPROBANTE_SECRET deben tener al menos 32 caracteres (openssl rand -hex 32)."
+[ "$JWT_SECRET" != "$COMPROBANTE_SECRET" ] || error "JWT_SECRET y COMPROBANTE_SECRET tienen que ser distintos."
 ok "$ENV_FILE completo"
 
 PUERTO_LOCAL="${CADDY_HTTP_PORT##*:}"
@@ -83,15 +87,14 @@ if [ "$MODO_VM" = true ]; then
 fi
 
 # --------------------------------------------- 2. Archivos generados (no versionados)
-paso "Generando configuración del cliente y credenciales de acceso"
+paso "Generando configuración del cliente y hash de basic_auth"
 mkdir -p "$RUNTIME"
 cat > "$RUNTIME/config.js" <<EOF
 // Generado por deploy/levantar.sh — NO editar ni commitear.
+// Etapa 3: sin tokens en el cliente; cada persona y cada terminal ingresa con su usuario.
 (function () {
     window.OMBU_CONFIG = {
-        API_BASE: window.location.origin + '/api',
-        TERMINAL_TOKEN: '${TERMINAL_TOKEN}',
-        ADMIN_TOKEN: '${ADMIN_TOKEN}'
+        API_BASE: window.location.origin + '/api'
     };
 })();
 EOF
@@ -158,12 +161,14 @@ if [ "$MODO_VM" = true ]; then
     echo "  Usuario:  $BASIC_AUTH_USER   (contraseña: BASIC_AUTH_PASSWORD en $ENV_FILE)"
     echo "  Salud:    https://${SITE_ADDRESS}/api/health"
     echo "  Apagar:   ./deploy/apagar.sh   (no borra datos)"
+    echo "  Usuarios: docker compose -p ombu-deploy exec api npm run crear-usuario"
     echo "================================================================"
     exit 0
 fi
 
 if [ "$SIN_TUNEL" = true ]; then
     echo; echo "Listo en modo local: $URL_LOCAL  (usuario: $BASIC_AUTH_USER, contraseña en $ENV_FILE)"
+    echo "Para ingresar al panel, creá los usuarios con: docker compose -p ombu-deploy exec api npm run crear-usuario"
     exit 0
 fi
 

@@ -10,7 +10,8 @@ const install = (path, exports) => {
 };
 // Cliente falso de pg: registra cada UPDATE y devuelve en orden los resultados encolados.
 const fakeClient = {
-    query: async (texto) => {
+    query: async (texto, params) => {
+        if (/UPDATE\s+barril/i.test(texto)) estado.ultimoUpdate = params;
         if (/UPDATE\s+barril/i.test(texto)) estado.eventos.push('update');
         return estado.resultados.shift() || { rows: [], rowCount: 1 };
     }
@@ -38,7 +39,7 @@ const fakeRes = () => {
     res.json = (body) => { res.body = body; return res; };
     return res;
 };
-const req = { body: { id_barril: 2, id_canilla: 8, id_empleado_conexion: 1 } };
+const req = { body: { id_barril: 2, id_canilla: 8 }, usuario: { id: 1, id_empleado: 1 } };
 
 test.beforeEach(() => {
     estado = { resultados: [], eventos: [] };
@@ -77,4 +78,26 @@ test('barril inexistente: sigue respondiendo 404 sin commit', async () => {
     // Assert
     assert.equal(res.statusCode, 404);
     assert.ok(!estado.eventos.includes('commit'));
+});
+
+test('usuario sin empleado vinculado: 409 y no abre la transacción', async () => {
+    // Arrange: el JWT no trae id_empleado (p. ej. un Admin sin empleado)
+    const res = fakeRes();
+    // Act
+    await conectarBarril({ body: { id_barril: 2, id_canilla: 8 }, usuario: { id: 9, id_empleado: null } }, res);
+    // Assert: el empleado sale del token; sin él no se registra quién operó
+    assert.equal(res.statusCode, 409);
+    assert.equal(res.body.codigo, 'USUARIO_SIN_EMPLEADO');
+    assert.deepEqual(estado.eventos, []);
+});
+
+test('el id_empleado del cuerpo se ignora: se usa el del usuario logueado', async () => {
+    // Arrange: canilla libre, barril en depósito; el cuerpo intenta suplantar al empleado 99
+    estado.resultados = [{ rows: [{ id_canilla: 8 }] }, { rows: [] }, { rows: [{ estado: 'En depósito', id_canilla: null }] }, { rows: [], rowCount: 1 }];
+    const res = fakeRes();
+    // Act
+    await conectarBarril({ body: { id_barril: 2, id_canilla: 8, id_empleado_conexion: 99 }, usuario: { id: 1, id_empleado: 1 } }, res);
+    // Assert: el UPDATE recibe (id_barril, id_canilla, empleado del token)
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(estado.ultimoUpdate, [2, 8, 1]);
 });
