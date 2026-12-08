@@ -1,26 +1,27 @@
 #!/usr/bin/env bash
-# Se ejecuta EN la VM (Ubuntu 24.04 x64), como el usuario con sudo (azureuser).
-# Instala Docker, agrega 2 GB de swap y clona/actualiza el repo. Es idempotente.
-#   ssh azureuser@<IP> 'bash -s' < deploy/preparar_vm.sh
+# Se ejecuta EN la VM (Ubuntu 24.04), como el usuario con sudo (ej. azureuser).
+# Instala Docker, jq y 1 GB de swap, y clona o actualiza el repo. Es idempotente.
+#   ssh azureuser@<IP> 'RAMA=final bash -s' < deploy/preparar_vm.sh
+# La base es Supabase: en la VM no corre ninguna base de datos (alcanza con 2 GB de RAM).
 set -euo pipefail
 
 REPO="https://github.com/LucianoCh21/sistema.cerveceria.ombu.git"
-RAMA="feature/iso25010-luciano"
+RAMA="${RAMA:-final}"
 DESTINO="$HOME/ombu"
 
 echo "==> Arquitectura: $(uname -m)"
-[ "$(uname -m)" = "x86_64" ] || { echo "ERROR: la imagen de SQL Server requiere x86_64." >&2; exit 1; }
 
-echo "==> Docker"
+echo "==> Docker y jq"
 if ! command -v docker >/dev/null; then
     curl -fsSL https://get.docker.com | sudo sh
 fi
 sudo usermod -aG docker "$USER"
 sudo docker compose version
+command -v jq >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq jq; }
 
-echo "==> Swap de 2 GB"
+echo "==> Swap de 1 GB"
 if ! sudo swapon --show | grep -q /swapfile; then
-    sudo fallocate -l 2G /swapfile
+    sudo fallocate -l 1G /swapfile
     sudo chmod 600 /swapfile
     sudo mkswap /swapfile
     sudo swapon /swapfile
@@ -28,7 +29,7 @@ if ! sudo swapon --show | grep -q /swapfile; then
 fi
 free -h
 
-echo "==> Repositorio ($RAMA)"
+echo "==> Repositorio (rama $RAMA)"
 if [ -d "$DESTINO/.git" ]; then
     git -C "$DESTINO" fetch origin
     git -C "$DESTINO" checkout "$RAMA"
@@ -37,4 +38,4 @@ else
     git clone --branch "$RAMA" "$REPO" "$DESTINO"
 fi
 git -C "$DESTINO" log --oneline -1
-echo "OK: VM preparada. Falta copiar deploy/.env y ejecutar ./deploy/levantar.sh --vm --primera-vez"
+echo "OK: VM preparada. Falta copiar deploy/.env (con DATABASE_URL) y ejecutar ./deploy/levantar.sh --vm --primera-vez"
