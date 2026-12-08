@@ -1,5 +1,6 @@
-// Unitarias con dobles (patrón AAA): conectar barril valida el estado del barril.
-// Antes del fix, un barril 'Conectado' en otra canilla se movía en silencio y uno 'Agotado' se reconectaba.
+// Unitarias con dobles (patrón AAA): las reglas de conexión, cambio, ajuste y retiro las
+// aplica la base (funciones de 002/006). Acá se prueba que la API traduzca cada error
+// OM1xx al HTTP correcto, que tome el empleado del JWT y que marque el usuario.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
@@ -8,96 +9,131 @@ const install = (path, exports) => {
     const id = require.resolve(path);
     require.cache[id] = { id, filename: id, loaded: true, exports };
 };
-// Cliente falso de pg: registra cada UPDATE y devuelve en orden los resultados encolados.
 const fakeClient = {
     query: async (texto, params) => {
-        if (/UPDATE\s+barril/i.test(texto)) estado.ultimoUpdate = params;
-        if (/UPDATE\s+barril/i.test(texto)) estado.eventos.push('update');
-        return estado.resultados.shift() || { rows: [], rowCount: 1 };
+        estado.consultas.push({ texto, params });
+        if (/sp_\w+\(/.test(texto) && estado.errorBase) throw estado.errorBase;
+        return { rows: [{ ok: true }], rowCount: 1 };
     }
 };
 install('../config/db', {
-    query: (...args) => fakeClient.query(...args),
-    // Igual que el real: COMMIT si fn termina bien, ROLLBACK si lanza.
+    query: (...a) => fakeClient.query(...a),
     withTransaction: async (fn) => {
-        try {
-            const r = await fn(fakeClient);
-            estado.eventos.push('commit');
-            return r;
-        } catch (e) {
-            estado.eventos.push('rollback');
-            throw e;
-        }
+        estado.transacciones++;
+        return fn(fakeClient);
     }
 });
 install('../config/redis', { getRedisClient: () => ({ del: async () => {} }) });
-const { conectarBarril } = require('../controllers/barrilController');
+const barrilController = require('../controllers/barrilController');
+const { cambiarBarril } = require('../controllers/stockController');
 
 const fakeRes = () => {
     const res = { statusCode: null, body: null };
     res.status = (code) => { res.statusCode = code; return res; };
     res.json = (body) => { res.body = body; return res; };
+    res.send = () => res;
     return res;
 };
-const req = { body: { id_barril: 2, id_canilla: 8 }, usuario: { id: 1, id_empleado: 1 } };
+const usuario = { id: 7, id_empleado: 1 };
+const errorBase = (code) => Object.assign(new Error(`mensaje de la base ${code}`), { code });
+const llamada = (re) => estado.consultas.find((c) => re.test(c.texto));
 
 test.beforeEach(() => {
-    estado = { resultados: [], eventos: [] };
+    estado = { consultas: [], transacciones: 0, errorBase: null };
 });
 
-test('barril conectado en otra canilla: 409 y no se mueve', async () => {
-    // Arrange: lock de la canilla 8 (libre); el barril 2 está conectado en la canilla 2
-    estado.resultados = [{ rows: [{ id_canilla: 8 }] }, { rows: [] }, { rows: [{ estado: 'Conectado', id_canilla: 2 }] }];
+const casos = [
+    // [código de la base, operación, status, código de la API]
+    ['OM126', 'cambiar', 409, 'BARRIL_NO_DISPONIBLE'],   // barril vacío o retirado
+    ['OM125', 'cambiar', 409, 'BARRIL_YA_CONECTADO'],
+    ['OM121', 'cambiar', 409, 'CANILLA_NO_DISPONIBLE'],
+    ['OM120', 'cambiar', 404, 'CANILLA_NO_ENCONTRADA'],
+    ['OM124', 'cambiar', 404, 'BARRIL_NO_ENCONTRADO'],
+    ['OM122', 'cambiar', 409, 'EMPLEADO_NO_HABILITADO'],
+    ['OM113', 'ajuste', 409, 'BARRIL_CONECTADO'],         // ajuste de un barril conectado
+    ['OM114', 'ajuste', 400, 'LITROS_FUERA_DE_RANGO'],
+    ['OM119', 'ajuste', 400, 'AJUSTE_SIN_CAMBIOS'],
+    ['OM112', 'ajuste', 404, 'BARRIL_NO_ENCONTRADO'],
+    ['OM134', 'desconectar', 409, 'BARRIL_NO_CONECTADO'],
+    ['OM135', 'retirar', 409, 'BARRIL_CONECTADO'],
+    ['OM136', 'retirar', 409, 'ESTADO_NO_PERMITIDO'],
+    ['OM133', 'retirar', 404, 'BARRIL_NO_ENCONTRADO']
+];
+const operaciones = {
+    cambiar: (res) => cambiarBarril({ params: { id: '2' }, body: { id_barril: 8, motivo: 'Cambio' }, usuario }, res),
+    ajuste: (res) => barrilController.ajustarBarril({ params: { id: '9' }, body: { litros: 5, motivo: 'Merma' }, usuario }, res),
+    desconectar: (res) => barrilController.desconectarBarril({ params: { id: '9' }, body: { motivo: 'Limpieza' }, usuario }, res),
+    retirar: (res) => barrilController.retirarBarril({ params: { id: '9' }, body: { motivo: 'Baja' }, query: {}, usuario }, res)
+};
+
+for (const [codigo, op, status, codigoApi] of casos) {
+    test(`${op}: error ${codigo} de la base → ${status} ${codigoApi}`, async () => {
+        // Arrange
+        estado.errorBase = errorBase(codigo);
+        const res = fakeRes();
+        // Act
+        await operaciones[op](res);
+        // Assert: status y código propios; el mensaje es el de la base
+        assert.equal(res.statusCode, status);
+        assert.equal(res.body.codigo, codigoApi);
+        assert.equal(res.body.error, `mensaje de la base ${codigo}`);
+    });
+}
+
+test('un error inesperado de la base responde 500 sin detalles', async () => {
+    estado.errorBase = errorBase('XX000');
     const res = fakeRes();
-    // Act
-    await conectarBarril(req, res);
-    // Assert
-    assert.equal(res.statusCode, 409);
-    assert.match(res.body.error, /ya está conectado en la canilla 2/);
-    assert.deepEqual(estado.eventos, ['rollback']);
+    const original = console.error;
+    console.error = () => {};
+    try {
+        await operaciones.cambiar(res);
+    } finally {
+        console.error = original;
+    }
+    assert.equal(res.statusCode, 500);
+    assert.equal(res.body.codigo, 'ERROR_INTERNO');
 });
 
-test('barril agotado: 409 y no se reconecta', async () => {
-    // Arrange: lock de la canilla 8 (libre); el barril 2 está agotado
-    estado.resultados = [{ rows: [{ id_canilla: 8 }] }, { rows: [] }, { rows: [{ estado: 'Agotado', id_canilla: 2 }] }];
+test('cambiar barril: llama a sp_cambiar_barril_canilla con el empleado del JWT, no el del cuerpo', async () => {
+    // Arrange: el cuerpo intenta suplantar al empleado 99
     const res = fakeRes();
     // Act
-    await conectarBarril(req, res);
+    await cambiarBarril({ params: { id: '2' }, body: { id_barril: '8', motivo: ' Cambio ', id_empleado: 99 }, usuario }, res);
     // Assert
-    assert.equal(res.statusCode, 409);
-    assert.match(res.body.error, /agotado/);
-    assert.deepEqual(estado.eventos, ['rollback']);
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(llamada(/sp_cambiar_barril_canilla/).params, [2, 8, 1, 'Cambio']);
+    // El usuario queda en la transacción para el trigger de auditoría
+    assert.deepEqual(llamada(/ombu\.stock_usuario/).params, ['7']);
 });
 
-test('barril inexistente: sigue respondiendo 404 sin commit', async () => {
-    // Arrange: lock de la canilla (libre), el barril no existe y el UPDATE no afecta filas
-    estado.resultados = [{ rows: [{ id_canilla: 8 }] }, { rows: [] }, { rows: [] }, { rows: [], rowCount: 0 }];
+test('conectar: llama a sp_conectar_barril (canilla libre) con motivo por defecto', async () => {
     const res = fakeRes();
-    // Act
-    await conectarBarril(req, res);
-    // Assert
-    assert.equal(res.statusCode, 404);
-    assert.ok(!estado.eventos.includes('commit'));
+    await barrilController.conectarBarril({ body: { id_barril: 8, id_canilla: 8, id_empleado_conexion: 99 }, usuario }, res);
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(llamada(/sp_conectar_barril/).params, [8, 8, 1, 'Conexión de barril']);
 });
 
 test('usuario sin empleado vinculado: 409 y no abre la transacción', async () => {
-    // Arrange: el JWT no trae id_empleado (p. ej. un Admin sin empleado)
     const res = fakeRes();
-    // Act
-    await conectarBarril({ body: { id_barril: 2, id_canilla: 8 }, usuario: { id: 9, id_empleado: null } }, res);
-    // Assert: el empleado sale del token; sin él no se registra quién operó
+    await cambiarBarril({ params: { id: '2' }, body: { id_barril: 8, motivo: 'x' }, usuario: { id: 9, id_empleado: null } }, res);
     assert.equal(res.statusCode, 409);
     assert.equal(res.body.codigo, 'USUARIO_SIN_EMPLEADO');
-    assert.deepEqual(estado.eventos, []);
+    assert.equal(estado.transacciones, 0);
 });
 
-test('el id_empleado del cuerpo se ignora: se usa el del usuario logueado', async () => {
-    // Arrange: canilla libre, barril en depósito; el cuerpo intenta suplantar al empleado 99
-    estado.resultados = [{ rows: [{ id_canilla: 8 }] }, { rows: [] }, { rows: [{ estado: 'En depósito', id_canilla: null }] }, { rows: [], rowCount: 1 }];
-    const res = fakeRes();
-    // Act
-    await conectarBarril({ body: { id_barril: 2, id_canilla: 8, id_empleado_conexion: 99 }, usuario: { id: 1, id_empleado: 1 } }, res);
-    // Assert: el UPDATE recibe (id_barril, id_canilla, empleado del token)
-    assert.equal(res.statusCode, 200);
-    assert.deepEqual(estado.ultimoUpdate, [2, 8, 1]);
+test('datos inválidos se rechazan antes de ir a la base (400)', async () => {
+    const pedidos = [
+        (res) => cambiarBarril({ params: { id: 'abc' }, body: { id_barril: 8, motivo: 'x' }, usuario }, res),
+        (res) => cambiarBarril({ params: { id: '2' }, body: { id_barril: 8 }, usuario }, res),             // sin motivo
+        (res) => cambiarBarril({ params: { id: '2' }, body: { id_barril: '8; DROP', motivo: 'x' }, usuario }, res),
+        (res) => barrilController.ajustarBarril({ params: { id: '9' }, body: { litros: -1, motivo: 'x' }, usuario }, res),
+        (res) => barrilController.ajustarBarril({ params: { id: '9' }, body: { litros: '1.234', motivo: 'x' }, usuario }, res),
+        (res) => barrilController.retirarBarril({ params: { id: '9' }, body: {}, query: {}, usuario }, res)
+    ];
+    for (const pedido of pedidos) {
+        const res = fakeRes();
+        await pedido(res);
+        assert.equal(res.statusCode, 400, JSON.stringify(res.body));
+    }
+    assert.equal(estado.transacciones, 0);
 });

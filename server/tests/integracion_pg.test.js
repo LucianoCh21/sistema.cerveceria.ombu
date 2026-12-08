@@ -74,6 +74,7 @@ let barrilController;
 let authService;
 let recargaService;
 let usuarioService;
+let usuarioStock;   // usuario Encargado de prueba (con su propio empleado) para las operaciones de stock
 
 const abrirSesion = (uid, idCanilla) => redis.set(`nfc:${uid}`, JSON.stringify({ id_canilla: idCanilla, cliente_nombre: 'Test' }));
 
@@ -98,7 +99,7 @@ const despachar = async ({ uid, idCanilla, idFormato = 1 }) => {
 const conectar = async (idBarril, idCanilla) => {
     const res = fakeRes();
     // El empleado sale del usuario logueado (JWT): empleado 1, Encargado.
-    await barrilController.conectarBarril({ body: { id_barril: idBarril, id_canilla: idCanilla }, usuario: { id: 1, id_empleado: 1 } }, res);
+    await barrilController.conectarBarril({ body: { id_barril: idBarril, id_canilla: idCanilla }, usuario: usuarioStock }, res);
     return res;
 };
 
@@ -141,6 +142,19 @@ describe('Integración PostgreSQL (etapas 2 y 3)', () => {
         await sqlTest.connect();
         const { aplicarMigraciones } = require('../db/migraciones');
         await aplicarMigraciones(sqlTest);
+
+        // Usuario para las operaciones de stock: el trigger guarda su id (FK a usuario).
+        // Hash de relleno: este usuario nunca hace login.
+        // Empleado Encargado propio: el empleado 1 lo usa el test de seguridad.
+        const e = await sqlTest.query(`
+            INSERT INTO empleado (nombre, apellido, rol, telefono, fecha_ingreso)
+            VALUES ('Stock', 'Test', 'Encargado', '0', current_date) RETURNING id_empleado`);
+        const idEmpleado = e.rows[0].id_empleado;
+        const u = await sqlTest.query(`
+            INSERT INTO usuario (nombre, email, password_hash, id_rol, id_empleado)
+            SELECT 'Stock Test', 'stock@test.ombu', repeat('x', 60), id_rol, $1 FROM rol WHERE nombre = 'Encargado'
+            RETURNING id_usuario`, [idEmpleado]);
+        usuarioStock = { id: u.rows[0].id_usuario, id_empleado: idEmpleado };
 
         db = require('../config/db');
         despachoController = require('../controllers/despachoController');
@@ -248,7 +262,8 @@ describe('Integración PostgreSQL (etapas 2 y 3)', () => {
 
     it('dos conexiones en paralelo a la misma canilla: una 200 y otra 409, un solo barril conectado', async (t) => {
         if (!disponible) return t.skip('Postgres no disponible');
-        // Arrange: canilla 8 libre; barriles 8 y 11 en depósito
+        // Arrange: canilla 8 libre (se activa: sp_cambiar_barril_canilla exige Activa o Sin Stock); barriles 8 y 11 en depósito
+        await sqlTest.query("UPDATE canilla SET estado = 'Activa' WHERE id_canilla = 8");
         // Act: otra sesión retiene la canilla 8 para que las dos conexiones compitan
         const respuestas = await competirTrasBloqueo('SELECT 1 FROM canilla WHERE id_canilla = $1 FOR UPDATE', [8], [
             () => conectar(8, 8),
@@ -263,14 +278,14 @@ describe('Integración PostgreSQL (etapas 2 y 3)', () => {
         assert.equal(Number(mov.n), 1);
     });
 
-    it('retirar un barril que nunca se conectó (En depósito) responde 204', async (t) => {
+    it('retirar un barril que nunca se conectó (En depósito, con litros) → Retirado sin fechas inventadas', async (t) => {
         if (!disponible) return t.skip('Postgres no disponible');
-        // Arrange: barril 9 en depósito (sin fecha_conexion); el CHECK de estado exige no inventar fecha_desconexion
+        // Arrange: barril 9 en depósito (6,50 L, sin fecha_conexion); el CHECK de estado exige no inventar fecha_desconexion
         const res = fakeRes();
         // Act
-        await barrilController.retirarBarril({ params: { id: 9 } }, res);
+        await barrilController.retirarBarril({ params: { id: 9 }, body: { motivo: 'Baja de prueba' }, query: {}, usuario: usuarioStock }, res);
         // Assert
-        assert.equal(res.statusCode, 204);
+        assert.equal(res.statusCode, 200, JSON.stringify(res.body));
         const b = await uno('SELECT estado, fecha_conexion, fecha_desconexion FROM barril WHERE id_barril = 9');
         assert.deepEqual(b, { estado: 'Retirado', fecha_conexion: null, fecha_desconexion: null });
     });
