@@ -1,123 +1,219 @@
 #!/usr/bin/env bash
-# Smoke test E1–E5 + Padlet 1 + verificaciones A/B (Padlet 2) contra la URL pública.
-# Se ejecuta en la máquina que corre el stack (usa docker exec para SQL, Redis y RabbitMQ).
-#   ./deploy/smoke-test.sh <dir_evidencias> [URL]     (URL por defecto: deploy/runtime/url_publica.txt)
-# ATENCIÓN: modifica datos de demo (saldos, barril 7 retirado, barril 5) y detiene/arranca
-# RabbitMQ y Redis. Al terminar, reinicializar con: ./deploy/levantar.sh [--vm] --primera-vez
-# No imprime tokens ni contraseñas.
+# Smoke test del despliegue (etapa 5). Corre contra la URL pública desde cualquier máquina:
+# solo usa HTTP (curl + jq), sin docker exec ni SQL.
+#
+#   ./deploy/smoke-test.sh [URL]                       (por defecto: deploy/runtime/url_publica.txt)
+#   ./deploy/smoke-test.sh --credenciales <archivo> [URL]
+#
+# Credenciales de prueba: variables de entorno (o un archivo FUERA del repo con estas líneas,
+# pasado con --credenciales; ej. deploy/runtime/smoke.env, que .gitignore excluye):
+#   SMOKE_ADMIN_EMAIL      SMOKE_ADMIN_PASSWORD
+#   SMOKE_ENCARGADO_EMAIL  SMOKE_ENCARGADO_PASSWORD   (vinculado a un empleado Encargado)
+#   SMOKE_CAJERO_EMAIL     SMOKE_CAJERO_PASSWORD
+#   SMOKE_TERMINAL_EMAIL   SMOKE_TERMINAL_PASSWORD
+# Datos del despacho de prueba (opcionales): SMOKE_TARJETA (A1B2C3D4E5), SMOKE_CANILLA (1), SMOKE_FORMATO (1).
+#
+# Recorre: health · login de cada rol y /me · 401 sin token y con contraseña incorrecta · 403 por rol ·
+#          resumen de stock (y su caché) · autenticación NFC · despacho de prueba + repetición idempotente ·
+#          comprobante firmado · movimiento de stock del despacho · refresh y logout.
+# ATENCIÓN: hace UN despacho real (descuenta saldo de la tarjeta y litros del barril de la canilla).
+# Hace 6 logins: el límite es 10 por minuto por IP, así que no lo corras dos veces seguidas.
+# No imprime contraseñas ni tokens (tampoco quedan en los argumentos de los procesos).
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-set -a; . ./deploy/.env; set +a
-EV="$1"; mkdir -p "$EV"
-U="${2:-$(cat deploy/runtime/url_publica.txt)}"
-TT="$TERMINAL_TOKEN"; AT="$ADMIN_TOKEN"
-J='Content-Type: application/json'
-sqlq() { docker exec sqlserver /opt/mssql-tools18/bin/sqlcmd -C -I -S localhost -U sa -P "$DB_PASSWORD" -d OmbuDB -h -1 -W -Q "SET NOCOUNT ON; $1"; }
-log() { echo "$*" | tee -a "$EV/00_resumen.txt"; }
-: > "$EV/00_resumen.txt"
-log "Fecha (reloj de la máquina): $(date -Is)"
-log "URL pública: $U"
 
-# Recarga de saldo para poder hacer todas las pruebas (datos de demo; se resetean al final)
-sqlq "UPDATE TarjetaNFC SET saldo_actual = 50000 WHERE id_tarjeta IN ('A1B2C3D4E5','F6G7H8I9J0');" >/dev/null
+CRED=""
+URL=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --credenciales) CRED="${2:?--credenciales necesita un archivo}"; shift ;;
+        -*) echo "Opción desconocida: $1"; exit 2 ;;
+        *) URL="$1" ;;
+    esac
+    shift
+done
+if [ -n "$CRED" ]; then
+    [ -f "$CRED" ] || { echo "No existe $CRED"; exit 2; }
+    set -a
+    # shellcheck disable=SC1090
+    . "$CRED"
+    set +a
+fi
+[ -n "$URL" ] || URL="$(cat deploy/runtime/url_publica.txt 2>/dev/null || true)"
+[ -n "$URL" ] || { echo "Falta la URL (argumento o deploy/runtime/url_publica.txt)."; exit 2; }
+URL="${URL%/}"
+command -v curl >/dev/null || { echo "Falta curl."; exit 2; }
+command -v jq >/dev/null || { echo "Falta jq (sudo apt install jq)."; exit 2; }
 
-log; log "== E1 Muro público"
-code=$(curl -s -o /dev/null -w '%{http_code}' "$U/"); log "GET / sin credenciales -> $code (esperado 401 basic_auth)"
-curl -s -u "$BASIC_AUTH_USER:$BASIC_AUTH_PASSWORD" -D "$EV/E1_headers_index.txt" -o /dev/null "$U/"
-log "GET / con credenciales -> $(head -1 "$EV/E1_headers_index.txt" | tr -d '\r')"
-grep -iE 'x-content-type-options|x-frame-options|referrer-policy' "$EV/E1_headers_index.txt" | tr -d '\r' | sed 's/^/   /' | tee -a "$EV/00_resumen.txt"
-curl -s -D "$EV/E1_headers_api.txt" "$U/api/canillas" > "$EV/E1_canillas.json"
-log "GET /api/canillas -> $(head -1 "$EV/E1_headers_api.txt" | tr -d '\r'), canillas: $(jq length "$EV/E1_canillas.json")"
-CFG=$(curl -s -u "$BASIC_AUTH_USER:$BASIC_AUTH_PASSWORD" "$U/src/config.js")
-log "config.js servido: API_BASE relativo=$(echo "$CFG" | grep -c "location.origin + '/api'"), contiene tokens por defecto del repo=$(echo "$CFG" | grep -c -e 'admin-secret-token-ombu' -e 'terminal-secret-token-ombu')"
-log "GET /api/nfc/tarjetas (token terminal, DEMO_MODE) -> $(curl -s -H "Authorization: Bearer $TT" "$U/api/nfc/tarjetas" | jq -r '"ok=" + (.ok|tostring) + " tarjetas=" + (.data|length|tostring)')"
-log "Puertos publicados en el host: $(docker ps --format '{{.Ports}}' | grep -oE '[0-9.]+:[0-9]+->' | sort -u | tr '\n' ' ')"
-curl -s "$U/api/health" > "$EV/E1_health.json"; log "GET /api/health -> $(cat "$EV/E1_health.json")"
+ROLES=(ADMIN ENCARGADO CAJERO TERMINAL)
+for r in "${ROLES[@]}"; do
+    e="SMOKE_${r}_EMAIL"; p="SMOKE_${r}_PASSWORD"
+    [ -n "${!e:-}" ] && [ -n "${!p:-}" ] || { echo "Faltan $e / $p (variables de entorno o --credenciales)."; exit 2; }
+done
+TARJETA="${SMOKE_TARJETA:-A1B2C3D4E5}"
+CANILLA="${SMOKE_CANILLA:-1}"
+FORMATO="${SMOKE_FORMATO:-1}"
 
-log; log "== E2 Terminal NFC: tap -> formatos -> despacho (idempotente) -> PDF"
-curl -s -H "Authorization: Bearer $TT" -H "$J" -d '{"id_tarjeta":"A1B2C3D4E5","id_canilla":1}' "$U/api/nfc/autenticar" > "$EV/E2_autenticar.json"
-log "autenticar -> ok=$(jq .ok "$EV/E2_autenticar.json") ttl=$(jq .ttl_segundos "$EV/E2_autenticar.json")"
-log "TTL en Redis: $(docker exec ombu-redis redis-cli TTL nfc:sesion:A1B2C3D4E5) s"
-curl -s -H "Authorization: Bearer $TT" "$U/api/nfc/formatos?id_canilla=1" > "$EV/E2_formatos.json"
-log "formatos -> $(jq -c '[.formatos[] | {id,nombre,precio}]' "$EV/E2_formatos.json")"
-K="smoke-$(date +%s)"
-curl -s -w '\nHTTP %{http_code}\n' -H "Authorization: Bearer $TT" -H "Idempotency-Key: $K" -H "$J" -d '{"id_tarjeta":"A1B2C3D4E5","id_canilla":1,"id_formato":1}' "$U/api/despachos" > "$EV/E2_despacho_1.txt"
-curl -s -w '\nHTTP %{http_code}\n' -H "Authorization: Bearer $TT" -H "Idempotency-Key: $K" -H "$J" -d '{"id_tarjeta":"A1B2C3D4E5","id_canilla":1,"id_formato":1}' "$U/api/despachos" > "$EV/E2_despacho_2_mismo_key.txt"
-ID=$(head -1 "$EV/E2_despacho_1.txt" | jq -r .id_despacho)
-log "despacho #1 -> $(tail -1 "$EV/E2_despacho_1.txt") id=$ID"
-log "despacho #2 misma clave -> $(tail -1 "$EV/E2_despacho_2_mismo_key.txt") idempotencia_aplicada=$(head -1 "$EV/E2_despacho_2_mismo_key.txt" | jq .idempotencia_aplicada) id=$(head -1 "$EV/E2_despacho_2_mismo_key.txt" | jq -r .id_despacho)"
-log "filas en Despacho con ese id: $(sqlq "SELECT COUNT(*) FROM Despacho WHERE id_despacho = $ID;")"
-curl -s -o "$EV/E2_comprobante_$ID.pdf" "$U/api/despachos/$ID/comprobante"
-pdftotext "$EV/E2_comprobante_$ID.pdf" "$EV/E2_comprobante_$ID.txt" 2>/dev/null
-log "comprobante -> $(head -c5 "$EV/E2_comprobante_$ID.pdf"), tarjeta: $(grep -o 'Tarjeta NFC: .*' "$EV/E2_comprobante_$ID.txt"), menciona saldo: $(grep -ci saldo "$EV/E2_comprobante_$ID.txt")"
+TMP="$(mktemp -d)"
+chmod 700 "$TMP"
+trap 'rm -rf "$TMP"' EXIT
+BODY="$TMP/body"
 
-log; log "== E3 Asíncrono: outbox -> RabbitMQ -> worker"
-sleep 5
-log "EventoOutbox del despacho $ID publicado_en: $(sqlq "SELECT CONVERT(varchar, publicado_en, 126) FROM EventoOutbox WHERE payload LIKE '%\"idDespacho\":$ID,%';")"
-docker logs ombu-worker 2>&1 | grep -E "Despacho #$ID" | tee "$EV/E3_worker.log" | sed 's/^/   /' | tee -a "$EV/00_resumen.txt"
-log "procesado por stock (idempotencia worker): $(sqlq "SELECT COUNT(*) FROM DespachoProcesadoStock WHERE id_despacho = $ID;")"
+PASA=0; FALLA=0
+ok()    { PASA=$((PASA + 1)); echo "  OK    $*"; }
+falla() { FALLA=$((FALLA + 1)); echo "  FALLA $*"; }
+seccion() { echo; echo "== $*"; }
+# esperar <descripción> <código esperado> <código obtenido> [detalle]
+esperar() {
+    if [ "$3" = "$2" ]; then ok "$1 -> HTTP $3${4:+ ($4)}"; else falla "$1 -> HTTP $3, se esperaba $2${4:+ ($4)} $(jq -c '{codigo,error}' "$BODY" 2>/dev/null)"; fi
+}
 
-log; log "== E4 Panel admin: caché + conectar barril"
-r1=$(curl -s -H "Authorization: Bearer $AT" "$U/api/stock/resumen" | jq -r .origen)
-r2=$(curl -s -H "Authorization: Bearer $AT" "$U/api/stock/resumen" | jq -r .origen)
-log "resumen 1 -> $r1, resumen 2 -> $r2, TTL caché: $(docker exec ombu-redis redis-cli TTL stock:muro:resumen) s"
-curl -s -w ' HTTP %{http_code}' -H "Authorization: Bearer $AT" -H "$J" -d '{"id_barril":9,"id_canilla":8,"id_empleado_conexion":1}' "$U/api/barriles/conectar" > "$EV/E4_barril_inexistente.txt"
-log "conectar barril 9 (no existe) -> $(cat "$EV/E4_barril_inexistente.txt")"
-curl -s -w ' HTTP %{http_code}' -H "Authorization: Bearer $AT" -H "$J" -d '{"id_barril":2,"id_canilla":1,"id_empleado_conexion":1}' "$U/api/barriles/conectar" > "$EV/E4_canilla_ocupada.txt"
-log "conectar barril 2 en canilla 1 (ocupada) -> $(cat "$EV/E4_canilla_ocupada.txt")"
-curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TT" "$U/api/stock/resumen" > "$EV/E4_terminal_sin_rol.txt"
-log "resumen con token de terminal (sin rol admin) -> HTTP $(cat "$EV/E4_terminal_sin_rol.txt")"
-log "-- invalidación de caché (fix 12cb92f): retirar barril 7"
-curl -s -H "Authorization: Bearer $AT" "$U/api/stock/resumen" >/dev/null
-log "clave en caché antes: $(docker exec ombu-redis redis-cli EXISTS stock:muro:resumen)"
-log "DELETE /api/barriles/7 -> HTTP $(curl -s -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $AT" "$U/api/barriles/7")"
-log "clave en caché después: $(docker exec ombu-redis redis-cli EXISTS stock:muro:resumen)"
-log "siguiente resumen -> $(curl -s -H "Authorization: Bearer $AT" "$U/api/stock/resumen" | tee "$EV/E4_resumen_post_retiro.json" | jq -r '.origen + " canilla7_barril=" + ((.data[] | select(.id_canilla==7) | .id_barril) | tostring)')"
+# pedir <método> <ruta> [rol|-] [json|-] [cabecera extra]: deja el cuerpo en $BODY e imprime el código HTTP.
+# El token va en un archivo de cabeceras (curl -H @archivo) y el cuerpo por stdin.
+pedir() {
+    local metodo="$1" ruta="$2" rol="${3:--}" datos="${4:--}" extra="${5:-}"
+    local args=(-s -o "$BODY" -w '%{http_code}' -X "$metodo" --max-time 30)
+    [ "$rol" != "-" ] && args+=(-H "@$TMP/h_$rol")
+    [ -n "$extra" ] && args+=(-H "$extra")
+    if [ "$datos" != "-" ]; then
+        printf '%s' "$datos" | curl "${args[@]}" -H 'Content-Type: application/json' --data-binary @- "$URL$ruta"
+    else
+        curl "${args[@]}" "$URL$ruta"
+    fi
+}
 
-log; log "== Padlet 1 en vivo (fix 4fd5dd8)"
-curl -s -H "Authorization: Bearer $TT" -H "$J" -d '{"id_tarjeta":"F6G7H8I9J0","id_canilla":2}' "$U/api/nfc/autenticar" >/dev/null
-K2="paralelo-$(date +%s)"
-for i in 1 2; do curl -s -w ' HTTP %{http_code}\n' -H "Authorization: Bearer $TT" -H "Idempotency-Key: $K2" -H "$J" -d '{"id_tarjeta":"F6G7H8I9J0","id_canilla":2,"id_formato":1}' "$U/api/despachos" > "$EV/P1_misma_clave_$i.txt" & done; wait
-for i in 1 2; do log "misma clave en paralelo #$i -> $(jq -r '(.codigo // ("ok id=" + (.id_despacho|tostring)))' < <(sed 's/ HTTP.*//' "$EV/P1_misma_clave_$i.txt")) $(grep -o 'HTTP [0-9]*' "$EV/P1_misma_clave_$i.txt")"; done
-curl -s -H "Authorization: Bearer $TT" -H "$J" -d '{"id_tarjeta":"F6G7H8I9J0","id_canilla":2}' "$U/api/nfc/autenticar" >/dev/null
-for i in 1 2; do curl -s -w ' HTTP %{http_code}\n' -H "Authorization: Bearer $TT" -H "Idempotency-Key: dos-claves-$i-$(date +%s%N)" -H "$J" -d '{"id_tarjeta":"F6G7H8I9J0","id_canilla":2,"id_formato":1}' "$U/api/despachos" > "$EV/P1_un_tap_dos_claves_$i.txt" & done; wait
-for i in 1 2; do log "un tap, dos claves #$i -> $(jq -r '(.codigo // ("ok id=" + (.id_despacho|tostring)))' < <(sed 's/ HTTP.*//' "$EV/P1_un_tap_dos_claves_$i.txt")) $(grep -o 'HTTP [0-9]*' "$EV/P1_un_tap_dos_claves_$i.txt")"; done
+# login <ROL> [cookie-jar]: guarda la cabecera Authorization en $TMP/h_<ROL>. Imprime el código HTTP.
+login() {
+    local rol="$1" jar="${2:-}" e="SMOKE_${1}_EMAIL" p="SMOKE_${1}_PASSWORD" codigo
+    local args=(-s -o "$BODY" -w '%{http_code}' --max-time 30 -H 'Content-Type: application/json')
+    [ -n "$jar" ] && args+=(-c "$jar")
+    for intento in 1 2; do
+        codigo=$(E="${!e}" P="${!p}" jq -n '{email: env.E, password: env.P}' \
+            | curl "${args[@]}" --data-binary @- "$URL/api/auth/login")
+        [ "$codigo" = "429" ] && [ "$intento" = 1 ] || break
+        echo "  ..    límite de logins por minuto alcanzado: espero 60 s y reintento" >&2
+        sleep 61
+    done
+    if [ "$codigo" = "200" ]; then
+        ( umask 077; printf 'Authorization: Bearer %s\n' "$(jq -r .access_token "$BODY")" > "$TMP/h_$rol" )
+    fi
+    echo "$codigo"
+}
 
-log; log "== E5a Resiliencia: RabbitMQ caído"
-docker stop ombu-rabbitmq >/dev/null; log "docker stop ombu-rabbitmq"
-curl -s -H "Authorization: Bearer $TT" -H "$J" -d '{"id_tarjeta":"A1B2C3D4E5","id_canilla":3}' "$U/api/nfc/autenticar" >/dev/null
-curl -s -w ' HTTP %{http_code}' -H "Authorization: Bearer $TT" -H "Idempotency-Key: e5-$(date +%s)" -H "$J" -d '{"id_tarjeta":"A1B2C3D4E5","id_canilla":3,"id_formato":1}' "$U/api/despachos" > "$EV/E5_despacho_sin_rabbit.txt"
-log "despacho con RabbitMQ caído -> $(grep -o 'HTTP [0-9]*' "$EV/E5_despacho_sin_rabbit.txt")"
-sleep 5
-log "eventos pendientes en outbox: $(sqlq "SELECT COUNT(*) FROM EventoOutbox WHERE publicado_en IS NULL;")"
-log "health: $(curl -s "$U/api/health")"
-docker start ombu-rabbitmq >/dev/null; log "docker start ombu-rabbitmq"
-for s in $(seq 1 30); do sleep 3; p=$(sqlq "SELECT COUNT(*) FROM EventoOutbox WHERE publicado_en IS NULL;"); [ "$p" = "0" ] && break; done
-log "eventos pendientes tras ~$((s*3)) s: $p"
-sleep 8
-docker logs ombu-worker 2>&1 | tail -8 > "$EV/E5_worker_reconexion.log"
-log "worker (últimas líneas):"; sed 's/^/   /' "$EV/E5_worker_reconexion.log" | tee -a "$EV/00_resumen.txt"
+echo "Smoke test de Cervecería Ombú contra $URL ($(date -Is))"
 
-log; log "== E5b Resiliencia: Redis caído"
-docker stop ombu-redis >/dev/null; log "docker stop ombu-redis"
-log "resumen stock -> $(curl -s -m 30 -w ' (%{time_total} s)' -H "Authorization: Bearer $AT" "$U/api/stock/resumen" | sed -E 's/.*"origen":"([a-z-]+)".*\(/origen=\1 (/')"
-log "tap NFC -> $(curl -s -m 30 -w ' HTTP %{http_code} (%{time_total} s)' -H "Authorization: Bearer $TT" -H "$J" -d '{"id_tarjeta":"A1B2C3D4E5","id_canilla":1}' "$U/api/nfc/autenticar" | sed -E 's/.*"codigo":"([A-Z_]+)".*( HTTP [0-9]+.*)/\1\2/')"
-docker start ombu-redis >/dev/null; log "docker start ombu-redis"
-sleep 5
-log "health tras reinicio: $(curl -s "$U/api/health")"
+seccion "Salud y páginas"
+c=$(pedir GET /api/health)
+esperar "GET /api/health" 200 "$c" "$(jq -c .servicios "$BODY" 2>/dev/null)"
+c=$(curl -s -o "$BODY" -w '%{http_code}' --max-time 30 "$URL/")
+case "$c" in
+    200) ok "GET / -> HTTP 200 (panel; basic auth apagado)" ;;
+    401) ok "GET / -> HTTP 401 (basic auth activado para las páginas)" ;;
+    *)   falla "GET / -> HTTP $c" ;;
+esac
+cabeceras=$(curl -s -D - -o /dev/null --max-time 30 "$URL/api/health" | tr -d '\r')
+for h in 'x-content-type-options: nosniff' 'x-frame-options: DENY' 'referrer-policy: no-referrer'; do
+    grep -qi "^$h" <<<"$cabeceras" && ok "cabecera $h" || falla "falta la cabecera $h"
+done
 
-log; log "== Verificación A (Padlet 2, fix 669c3f4): exclusión mutua con UPDLOCK"
-curl -s -H "Authorization: Bearer $TT" -H "$J" -d '{"id_tarjeta":"A1B2C3D4E5","id_canilla":4}' "$U/api/nfc/autenticar" >/dev/null
-docker exec sqlserver /opt/mssql-tools18/bin/sqlcmd -C -I -S localhost -U sa -P "$DB_PASSWORD" -d OmbuDB -Q "BEGIN TRAN; SELECT id_barril FROM Barril WITH (UPDLOCK, ROWLOCK) WHERE id_canilla = 4 AND estado = 'Conectado' AND fecha_desconexion IS NULL; WAITFOR DELAY '00:00:08'; ROLLBACK;" >/dev/null &
-SQLPID=$!; sleep 2
-curl -s -o "$EV/A_despacho_bloqueado.json" -w '%{http_code} %{time_total}' -H "Authorization: Bearer $TT" -H "Idempotency-Key: lockA-$(date +%s)" -H "$J" -d '{"id_tarjeta":"A1B2C3D4E5","id_canilla":4,"id_formato":1}' "$U/api/despachos" > "$EV/A_tiempo.txt"
-wait $SQLPID
-log "otra sesión SQL retiene el barril de la canilla 4 durante 8 s; el despacho esperó y respondió HTTP $(cut -d' ' -f1 "$EV/A_tiempo.txt") en $(cut -d' ' -f2 "$EV/A_tiempo.txt") s"
+seccion "Autenticación"
+c=$(pedir GET /api/canillas)
+esperar "GET /api/canillas sin token" 401 "$c"
+c=$(pedir POST /api/auth/login - '{"email":"smoke-no-existe@ombu.invalid","password":"incorrecta-123"}')
+if [ "$c" = "429" ]; then
+    echo "  ..    límite de logins por minuto alcanzado: espero 60 s y reintento"
+    sleep 61
+    c=$(pedir POST /api/auth/login - '{"email":"smoke-no-existe@ombu.invalid","password":"incorrecta-123"}')
+fi
+esperar "login con usuario inexistente" 401 "$c"
+declare -A ROL_ESPERADO=([ADMIN]=Admin [ENCARGADO]=Encargado [CAJERO]=Cajero [TERMINAL]=Terminal)
+for r in "${ROLES[@]}"; do
+    c=$(login "$r")
+    if [ "$c" != "200" ]; then
+        falla "login $r -> HTTP $c $(jq -c '{codigo,error}' "$BODY" 2>/dev/null)"
+        continue
+    fi
+    c=$(pedir GET /api/auth/me "$r")
+    rol=$(jq -r '.usuario.rol // empty' "$BODY" 2>/dev/null)
+    if [ "$c" = "200" ] && [ "$rol" = "${ROL_ESPERADO[$r]}" ]; then
+        ok "login $r y /me -> rol $rol, $(jq '.usuario.permisos | length' "$BODY") permisos"
+    else
+        falla "/me de $r -> HTTP $c, rol '$rol' (se esperaba ${ROL_ESPERADO[$r]})"
+    fi
+done
+for r in "${ROLES[@]}"; do
+    [ -f "$TMP/h_$r" ] || { echo; echo "No se pudo ingresar con todos los roles: se corta acá."; echo "Resultado: $PASA OK, $((FALLA)) FALLA"; exit 1; }
+done
 
-log; log "== Verificación B (Padlet 2): sin sobreventa con dos despachos simultáneos"
-sqlq "UPDATE Barril SET litros_restantes = 0.40 WHERE id_barril = 5;" >/dev/null
-log "barril 5 (canilla 5) con 0.40 L: alcanza para una Media Pinta (0.25 L), no para dos"
-for T in A1B2C3D4E5 F6G7H8I9J0; do curl -s -H "Authorization: Bearer $TT" -H "$J" -d "{\"id_tarjeta\":\"$T\",\"id_canilla\":5}" "$U/api/nfc/autenticar" >/dev/null; done
-for T in A1B2C3D4E5 F6G7H8I9J0; do curl -s -w ' HTTP %{http_code}\n' -H "Authorization: Bearer $TT" -H "Idempotency-Key: raceB-$T-$(date +%s%N)" -H "$J" -d "{\"id_tarjeta\":\"$T\",\"id_canilla\":5,\"id_formato\":1}" "$U/api/despachos" > "$EV/B_$T.txt" & done; wait
-for T in A1B2C3D4E5 F6G7H8I9J0; do log "tarjeta $T -> $(jq -r '(.codigo // ("ok id=" + (.id_despacho|tostring)))' < <(sed 's/ HTTP.*//' "$EV/B_$T.txt")) $(grep -o 'HTTP [0-9]*' "$EV/B_$T.txt")"; done
-log "litros_restantes del barril 5 tras la carrera: $(sqlq "SELECT litros_restantes FROM Barril WHERE id_barril = 5;") (esperado 0.15)"
+seccion "Permisos por rol (403)"
+c=$(pedir POST /api/canillas/"$CANILLA"/cambiar-barril CAJERO '{"id_barril":1,"motivo":"smoke test"}')
+esperar "Cajero cambia un barril" 403 "$c"
+c=$(pedir GET /api/stock/resumen TERMINAL)
+esperar "Terminal pide el resumen de stock" 403 "$c"
+c=$(pedir GET /api/usuarios ENCARGADO)
+esperar "Encargado lista usuarios" 403 "$c"
+c=$(pedir GET /api/usuarios ADMIN)
+esperar "Admin lista usuarios" 200 "$c"
+
+seccion "Stock"
+c=$(pedir GET /api/stock/resumen ENCARGADO)
+esperar "resumen de stock (Encargado)" 200 "$c" "$(jq -r '"\(.data | length) cervezas, origen \(.origen)"' "$BODY" 2>/dev/null)"
+c=$(pedir GET /api/stock/resumen CAJERO)
+esperar "resumen de stock otra vez (Cajero, solo lectura)" 200 "$c" "origen $(jq -r .origen "$BODY" 2>/dev/null)"
+c=$(pedir GET /api/stock/deposito ENCARGADO)
+esperar "barriles en depósito" 200 "$c" "$(jq '.data | length' "$BODY" 2>/dev/null) barriles"
+c=$(pedir GET /api/canillas CAJERO)
+esperar "canillas" 200 "$c" "$(jq 'length' "$BODY" 2>/dev/null) canillas"
+
+seccion "Terminal NFC y despacho de prueba (tarjeta $TARJETA, canilla $CANILLA, formato $FORMATO)"
+c=$(pedir POST /api/nfc/autenticar TERMINAL "{\"id_tarjeta\":\"$TARJETA\",\"id_canilla\":$CANILLA}")
+esperar "autenticación NFC" 200 "$c" "ttl $(jq -r '.ttl_segundos // "?"' "$BODY" 2>/dev/null) s"
+CLAVE="smoke-$(date +%s)-$$"
+DESPACHO="{\"id_tarjeta\":\"$TARJETA\",\"id_canilla\":$CANILLA,\"id_formato\":$FORMATO}"
+c=$(pedir POST /api/despachos TERMINAL "$DESPACHO" "Idempotency-Key: $CLAVE")
+ID=""; COMPROBANTE=""; BARRIL=""
+if [ "$c" = "201" ]; then
+    ID=$(jq -r .id_despacho "$BODY"); COMPROBANTE=$(jq -r .comprobante_url "$BODY"); BARRIL=$(jq -r .id_barril "$BODY")
+    ok "despacho -> HTTP 201, #$ID: $(jq -r '"\(.formato) de \(.cerveza), \(.mililitros_servidos) ml, $\(.importe_cobrado), saldo $\(.saldo_restante)"' "$BODY")"
+else
+    falla "despacho -> HTTP $c $(jq -c '{codigo,error}' "$BODY" 2>/dev/null)"
+fi
+if [ -n "$ID" ]; then
+    c=$(pedir POST /api/despachos TERMINAL "$DESPACHO" "Idempotency-Key: $CLAVE")
+    if [ "$c" = "200" ] && [ "$(jq -r .idempotencia_aplicada "$BODY")" = "true" ] && [ "$(jq -r .id_despacho "$BODY")" = "$ID" ]; then
+        ok "repetición con la misma Idempotency-Key -> HTTP 200, mismo despacho #$ID (no se cobra dos veces)"
+    else
+        falla "repetición con la misma clave -> HTTP $c, id $(jq -r .id_despacho "$BODY" 2>/dev/null)"
+    fi
+    c=$(curl -s -o "$TMP/comprobante.pdf" -w '%{http_code}' --max-time 30 "$URL$COMPROBANTE")
+    if [ "$c" = "200" ] && [ "$(head -c 4 "$TMP/comprobante.pdf")" = "%PDF" ]; then
+        ok "comprobante firmado -> HTTP 200, PDF de $(wc -c < "$TMP/comprobante.pdf") bytes"
+    else
+        falla "comprobante firmado -> HTTP $c"
+    fi
+    c=$(pedir GET "/api/despachos/$ID/comprobante?exp=9999999999&firma=adulterada")
+    [ "$c" -ge 400 ] && [ "$c" -lt 500 ] && ok "comprobante con firma adulterada -> HTTP $c" || falla "comprobante con firma adulterada -> HTTP $c"
+    c=$(pedir GET "/api/stock/movimientos?id_barril=$BARRIL&por_pagina=10" ENCARGADO)
+    mov=$(jq -r --arg id "$ID" '[.movimientos[] | select((.id_despacho|tostring) == $id)][0] | if . then "\(.tipo_movimiento) \(.delta_litros) L" else empty end' "$BODY" 2>/dev/null)
+    [ "$c" = "200" ] && [ -n "$mov" ] && ok "movimiento de stock del despacho #$ID en el barril $BARRIL: $mov" \
+        || falla "no aparece el movimiento del despacho #$ID en /api/stock/movimientos (HTTP $c)"
+fi
+
+seccion "Sesión: refresh y logout"
+JAR="$TMP/cookies"
+c=$(login ENCARGADO "$JAR")
+esperar "login con cookie de refresh" 200 "$c"
+if [[ "$URL" == http://* ]] && ! [[ "$URL" =~ ^http://(localhost|127\.0\.0\.1)(:|/|$) ]]; then
+    echo "  --    refresh omitido: la cookie es Secure y la URL no es HTTPS"
+else
+    c=$(curl -s -o "$BODY" -w '%{http_code}' --max-time 30 -b "$JAR" -c "$JAR" -X POST "$URL/api/auth/refresh")
+    esperar "refresh con la cookie" 200 "$c"
+    c=$(curl -s -o "$BODY" -w '%{http_code}' --max-time 30 -b "$JAR" -X POST "$URL/api/auth/logout")
+    esperar "logout" 204 "$c"
+    c=$(curl -s -o "$BODY" -w '%{http_code}' --max-time 30 -b "$JAR" -X POST "$URL/api/auth/refresh")
+    esperar "refresh después del logout" 401 "$c"
+fi
+
+echo
+echo "Resultado: $PASA OK, $FALLA FALLA"
+[ "$FALLA" -eq 0 ]
