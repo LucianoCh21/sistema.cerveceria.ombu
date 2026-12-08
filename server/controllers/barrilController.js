@@ -90,11 +90,19 @@ const PG_UNIQUE_VIOLATION = '23505';
  * uq_barril_canilla_conectado es la última barrera (23505 -> 409).
  */
 const conectarBarril = async (req, res) => {
-    // 1. Extraemos los parámetros. Se añade id_empleado_conexion que es NOT NULL en tu BD
-    const { id_barril, id_canilla, id_empleado_conexion } = req.body;
+    // 1. Extraemos los parámetros. El empleado que conecta sale del usuario logueado
+    // (usuario.id_empleado en el JWT), no del cuerpo: queda registrado quién operó.
+    const { id_barril, id_canilla } = req.body || {};
+    const id_empleado_conexion = req.usuario && req.usuario.id_empleado;
 
-    if (!id_barril || !id_canilla || !id_empleado_conexion) {
-        return res.status(400).json({ error: "Se requiere id_barril, id_canilla y id_empleado_conexion." });
+    if (!id_barril || !id_canilla) {
+        return res.status(400).json({ error: "Se requiere id_barril e id_canilla." });
+    }
+    if (!id_empleado_conexion) {
+        return res.status(409).json({
+            error: "Tu usuario no está vinculado a un empleado: no puede operar barriles.",
+            codigo: "USUARIO_SIN_EMPLEADO"
+        });
     }
 
     try {

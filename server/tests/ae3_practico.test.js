@@ -15,6 +15,13 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const request = require('supertest');
+// Etapa 3: las rutas exigen JWT. Se firma un token de Admin de prueba con un secreto de prueba.
+process.env.JWT_SECRET = process.env.JWT_SECRET || 'jwt-ae3-0123456789-0123456789-0123456789';
+process.env.COMPROBANTE_SECRET = process.env.COMPROBANTE_SECRET || 'comprobante-ae3-0123456789-0123456789-01';
+const TOKEN_ADMIN_E3 = require('../services/authService').emitirAccessToken(
+    { id_usuario: 1, nombre: 'Admin test', rol: 'Admin', id_empleado: 1 },
+    ['barriles.operar', 'stock.ver', 'stock.ajustar', 'tarjetas.recargar', 'usuarios.gestionar']
+);
 const app = require('../index');
 
 /* ───────────────────────────────────────────────────────────────
@@ -104,7 +111,7 @@ describe('Test 2 – Integración: POST /api/canillas → 201', () => {
         }
 
         // Arrange
-        const TOKEN_ADMIN = process.env.ADMIN_TOKEN || 'admin-secret-token-ombu';
+        const TOKEN_ADMIN = TOKEN_ADMIN_E3;
         const payload = {
             numero: 999,       // Número alto para evitar colisiones
             estado: 'Activa'
@@ -135,7 +142,7 @@ describe('Test 2 – Integración: POST /api/canillas → 201', () => {
 describe('Test 3 – Borde: POST /api/canillas con datos inválidos → 400', () => {
     it('debe rechazar con 400 cuando falta el campo "numero"', async () => {
         // Arrange
-        const TOKEN_ADMIN = process.env.ADMIN_TOKEN || 'admin-secret-token-ombu';
+        const TOKEN_ADMIN = TOKEN_ADMIN_E3;
         const payloadInvalido = {
             // "numero" omitido intencionalmente
             estado: 'Activa'
@@ -157,7 +164,7 @@ describe('Test 3 – Borde: POST /api/canillas con datos inválidos → 400', ()
 
     it('debe rechazar con 400 cuando falta el campo "estado"', async () => {
         // Arrange
-        const TOKEN_ADMIN = process.env.ADMIN_TOKEN || 'admin-secret-token-ombu';
+        const TOKEN_ADMIN = TOKEN_ADMIN_E3;
         const payloadInvalido = {
             numero: 123
             // "estado" omitido intencionalmente

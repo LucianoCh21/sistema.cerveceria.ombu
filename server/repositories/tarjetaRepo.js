@@ -56,6 +56,34 @@ class TarjetaRepository {
         `, [idTarjeta, monto]);
         return result.rows[0] || null;
     }
+
+    /** Bloquea la tarjeta para la recarga (FOR UPDATE): una recarga y un despacho simultáneos quedan en fila. */
+    async findParaRecarga(client, idTarjeta) {
+        const result = await client.query(
+            'SELECT id_tarjeta, saldo_actual, estado FROM tarjetanfc WHERE id_tarjeta = $1 FOR UPDATE',
+            [idTarjeta]
+        );
+        return result.rows[0] || null;
+    }
+
+    async acreditarSaldo(client, idTarjeta, monto) {
+        const result = await client.query(`
+            UPDATE tarjetanfc
+            SET saldo_actual = saldo_actual + $2
+            WHERE id_tarjeta = $1 AND estado = 'Activa'
+            RETURNING id_tarjeta, saldo_actual
+        `, [idTarjeta, monto]);
+        return result.rows[0] || null;
+    }
+
+    async insertarRecarga(client, { idTarjeta, idEmpleado, monto, medioPago }) {
+        const result = await client.query(`
+            INSERT INTO recarga (id_tarjeta, id_empleado, monto, medio_pago, fecha_hora)
+            VALUES ($1, $2, $3, $4, now())
+            RETURNING id_recarga, fecha_hora
+        `, [idTarjeta, idEmpleado, monto, medioPago]);
+        return result.rows[0];
+    }
 }
 
 module.exports = new TarjetaRepository();

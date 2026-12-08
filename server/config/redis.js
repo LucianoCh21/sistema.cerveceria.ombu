@@ -177,7 +177,49 @@ const consumirNfcSession = async (uid) => {
     return data ? JSON.parse(data) : null;
 };
 
+// ---------------------------------------------------------------------
+// Refresh tokens (módulo de seguridad). Se guarda solo el HASH del token,
+// nunca el token. Cada usuario tiene además un SET con sus hashes, para poder
+// cerrar todas sus sesiones (desactivación, cambio de rol o de contraseña).
+// Propagan los errores de Redis: sin Redis no se emiten ni renuevan sesiones.
+// ---------------------------------------------------------------------
+const claveRefresh = (hash) => `auth:refresh:${hash}`;
+const claveSesionesUsuario = (idUsuario) => `auth:usuario:${idUsuario}:refresh`;
+
+const guardarRefresh = async (hash, idUsuario, ttlSeconds) => {
+    const client = await getReadyClient();
+    await client.multi()
+        .set(claveRefresh(hash), JSON.stringify({ id_usuario: idUsuario }), 'EX', ttlSeconds)
+        .sadd(claveSesionesUsuario(idUsuario), hash)
+        .expire(claveSesionesUsuario(idUsuario), ttlSeconds)
+        .exec();
+};
+
+/** Consume el refresh de forma atómica (GETDEL): cada token sirve una sola vez. */
+const consumirRefresh = async (hash) => {
+    const client = await getReadyClient();
+    const data = await client.getdel(claveRefresh(hash));
+    if (!data) return null;
+    const sesion = JSON.parse(data);
+    await client.srem(claveSesionesUsuario(sesion.id_usuario), hash);
+    return sesion;
+};
+
+/** Borra todos los refresh de un usuario. */
+const revocarRefreshDeUsuario = async (idUsuario) => {
+    const client = await getReadyClient();
+    const hashes = await client.smembers(claveSesionesUsuario(idUsuario));
+    const multi = client.multi();
+    for (const hash of hashes) multi.del(claveRefresh(hash));
+    multi.del(claveSesionesUsuario(idUsuario));
+    await multi.exec();
+    return hashes.length;
+};
+
 module.exports = {
+    guardarRefresh,
+    consumirRefresh,
+    revocarRefreshDeUsuario,
     getRedisClient,
     get redisClient() { return getRedisClient(); },
     get client() { return getRedisClient(); },

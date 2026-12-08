@@ -1,21 +1,21 @@
 const express = require('express');
 const router = express.Router();
-const { requireRole } = require('../middleware/auth');
-const { 
-    getCanillas, 
-    getCanillaById, 
-    createCanilla, 
-    updateCanilla, 
-    deleteCanilla 
+const { autorizar } = require('../middleware/auth');
+const {
+    getCanillas,
+    getCanillaById,
+    createCanilla,
+    updateCanilla,
+    deleteCanilla
 } = require('../controllers/canillaController');
 
-// Lecturas públicas para el muro de canillas
-router.get('/', getCanillas);
-router.get('/:id', getCanillaById);
+// Muro de canillas: personal con stock.ver y la terminal de la canilla
+router.get('/', autorizar('stock.ver', 'despachos.operar'), getCanillas);
+router.get('/:id', autorizar('stock.ver', 'despachos.operar'), getCanillaById);
 
-// Operaciones de gestión protegidas exclusivamente para administradores
-router.post('/', requireRole('admin'), createCanilla);
-router.put('/:id', requireRole('admin'), updateCanilla);
-router.delete('/:id', requireRole('admin'), deleteCanilla);
+// Alta, edición y baja de canillas: mismo permiso que operar barriles (Admin y Encargado)
+router.post('/', autorizar('barriles.operar'), createCanilla);
+router.put('/:id', autorizar('barriles.operar'), updateCanilla);
+router.delete('/:id', autorizar('barriles.operar'), deleteCanilla);
 
 module.exports = router;

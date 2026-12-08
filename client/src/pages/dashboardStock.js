@@ -22,49 +22,15 @@ const getApiBase = () => {
     return 'http://localhost:3000/api';
 };
 
-const getAdminToken = () => {
-    if (typeof window !== 'undefined' && window.OMBU_CONFIG && window.OMBU_CONFIG.ADMIN_TOKEN) {
-        return window.OMBU_CONFIG.ADMIN_TOKEN;
-    }
-    return 'admin-secret-token-ombu';
-};
-
-/**
- * F-14: Obtiene el ID del empleado autenticado real en lugar de un valor hardcodeado.
- */
-function getAuthenticatedEmpleadoId() {
-    if (typeof window === 'undefined') return 1;
-
-    const fromSession = sessionStorage.getItem('id_empleado') || sessionStorage.getItem('empleado_id');
-    if (fromSession && !isNaN(parseInt(fromSession, 10))) {
-        return parseInt(fromSession, 10);
-    }
-
-    const fromLocal = localStorage.getItem('id_empleado') || localStorage.getItem('empleado_id');
-    if (fromLocal && !isNaN(parseInt(fromLocal, 10))) {
-        return parseInt(fromLocal, 10);
-    }
-
-    if (window.empleadoAutenticado && window.empleadoAutenticado.id_empleado) {
-        return parseInt(window.empleadoAutenticado.id_empleado, 10);
-    }
-
-    if (window.usuarioAutenticado && window.usuarioAutenticado.id_empleado) {
-        return parseInt(window.usuarioAutenticado.id_empleado, 10);
-    }
-
-    if (window.OMBU_CONFIG && window.OMBU_CONFIG.ID_EMPLEADO) {
-        return parseInt(window.OMBU_CONFIG.ID_EMPLEADO, 10);
-    }
-
-    // Por defecto toma la sesión administrativa del encargado
-    return 1;
-}
+// Etapa 3: las llamadas usan la sesión del usuario (src/api/auth.js). El empleado que conecta
+// el barril lo toma el servidor del usuario logueado: el cliente ya no lo envía.
+const apiFetch = (url, opciones) => window.OmbuAuth.fetch(url, opciones);
+const puedeOperarBarriles = () => window.OmbuAuth.tienePermiso('barriles.operar');
 
 class DashboardStock {
     constructor() {
         this.inicializarModal();
-        this.cargarStock();
+        // El stock se carga al entrar a la vista (requiere sesión con stock.ver).
     }
 
     inicializarModal() {
@@ -189,7 +155,7 @@ class DashboardStock {
             modal.close();
         });
 
-        // F-14: Payload con ID de empleado autenticado real
+        // F-14: el servidor registra el empleado del usuario logueado
         btnConectar.addEventListener('click', async () => {
             const idCanilla = modal.getAttribute('data-canilla');
             const val = inputBarril.value.trim();
@@ -199,22 +165,15 @@ class DashboardStock {
                 return;
             }
 
-            const idEmpleadoAutenticado = getAuthenticatedEmpleadoId();
-
             try {
                 const apiBase = getApiBase();
-                const token = getAdminToken();
 
-                const response = await fetch(`${apiBase}/barriles/conectar`, {
+                const response = await apiFetch(`${apiBase}/barriles/conectar`, {
                     method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'Authorization': `Bearer ${token}`
-                    },
+                    headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
                         id_barril: parseInt(val, 10),
-                        id_canilla: parseInt(idCanilla, 10),
-                        id_empleado_conexion: idEmpleadoAutenticado
+                        id_canilla: parseInt(idCanilla, 10)
                     })
                 });
 
@@ -254,13 +213,8 @@ class DashboardStock {
 
         try {
             const apiBase = getApiBase();
-            const token = getAdminToken();
 
-            const response = await fetch(`${apiBase}/stock/resumen`, {
-                headers: {
-                    'Authorization': `Bearer ${token}`
-                }
-            });
+            const response = await apiFetch(`${apiBase}/stock/resumen`);
 
             if (!response.ok) {
                 const errData = await response.json().catch(() => ({}));
@@ -353,6 +307,10 @@ class DashboardStock {
                 `;
 
                 const btnConectar = card.querySelector('.btn-conectar');
+                // Solo Admin y Encargado (barriles.operar) ven el botón; el Cajero consulta.
+                if (!puedeOperarBarriles()) {
+                    btnConectar.closest('.tarjeta-footer').remove();
+                }
                 btnConectar.addEventListener('click', () => {
                     const modal = document.getElementById('modal-conexion-barril');
                     const msgError = document.getElementById('modal-mensaje-error');

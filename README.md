@@ -26,6 +26,12 @@ Copie `.env.example` a `.env` en la raíz y complete `POSTGRES_USER`, `POSTGRES_
 DATABASE_URL=postgresql://<USUARIO>:<PASSWORD>@localhost:15432/ombudb
 DATABASE_SSL=false
 \`\`\`
+Complete también los secretos de seguridad (la API **no arranca** sin ellos; mínimo 32 caracteres y distintos entre sí). Generelos con `openssl rand -hex 32` y no los comparta:
+\`\`\`env
+JWT_SECRET=
+COMPROBANTE_SECRET=
+CLIENT_ORIGIN=http://localhost:8080
+\`\`\`
 
 ### 3. Instalar Dependencias e Inicializar Base de Datos
 Desde la terminal, ingrese a la carpeta del servidor e instale los paquetes:
@@ -43,9 +49,30 @@ node index.js
 \`\`\`
 *Verá en consola que el servidor Express está activo y que el Worker de RabbitMQ se encuentra escuchando eventos.*
 
-### 5. Ejecutar el Frontend
-Abra el archivo `client/index.html` utilizando la extensión **Live Server** en Visual Studio Code.
-Navegue a la sección **"Barriles y Stock"** en el menú lateral para ver el dashboard en tiempo real, visualizar la velocidad de la caché y probar la reasignación de barriles mediante el modal interactivo.
+### 5. Crear usuarios e ingresar
+No hay usuarios ni contraseñas en el repositorio. Cree el primero por consola (pide la contraseña sin mostrarla):
+\`\`\`bash
+docker compose exec api npm run crear-usuario   # o, desde server/: npm run crear-usuario
+\`\`\`
+Abra el cliente en `http://localhost:8080` (el origen tiene que coincidir con `CLIENT_ORIGIN`) e ingrese. El menú muestra solo lo que su rol puede hacer. La terminal NFC ingresa con un usuario de rol **Terminal**. Ver la sección *Seguridad*.
+
+## Seguridad
+
+Resumen; el detalle de roles, permisos y rutas está en [`docs/ROLES_Y_PERMISOS.md`](docs/ROLES_Y_PERMISOS.md) y el contrato en [`docs/openapi.yaml`](docs/openapi.yaml).
+
+| Tema | Cómo funciona |
+|---|---|
+| Login | `POST /api/auth/login` con email y contraseña. Contraseñas con **bcrypt** (costo 12). Email inexistente y contraseña incorrecta responden igual. |
+| Sesión | **JWT de acceso de 15 min** (HS256, firmado con `JWT_SECRET`) que el cliente guarda **solo en memoria**. **Refresh token** en cookie `ombu_refresh` **httpOnly, Secure, SameSite=Strict**, `Path=/api/auth`, 8 h; en Redis se guarda solo su hash y se **rota** en cada uso. `POST /api/auth/refresh`, `POST /api/auth/logout`, `GET /api/auth/me`. |
+| Autorización | `protegerApi` exige JWT en todo `/api` salvo la lista explícita `RUTAS_PUBLICAS` (`server/middleware/auth.js`). `autorizar(permiso)` por ruta: sin token **401**, sin permiso **403** (`SIN_PERMISO`). |
+| Fuerza bruta | **Bloqueo de la cuenta 15 min tras 5 intentos fallidos** (423) y **rate limit de 10 logins por minuto por IP** (429). |
+| Auditoría | Logins (exitosos, fallidos, bloqueados, de usuarios inactivos) y cada 403 quedan en `auditoria_acceso` con usuario, IP y resultado. |
+| Usuarios | Pantalla **Usuarios** (solo Admin): alta, rol, activar/desactivar, reseteo de contraseña. Cada cambio cierra las sesiones del afectado. Cada usuario puede cambiar su propia contraseña. |
+| Recargas | `POST /api/tarjetas/:id/recargas` (Cajero, Encargado y Admin). Registra el **empleado del usuario logueado**, nunca uno enviado por el cliente. |
+| Comprobante | Público pero con **enlace firmado** (HMAC-SHA256 con `COMPROBANTE_SECRET`, vence en 15 min). Sin firma válida: 401. |
+| CORS | Solo `CLIENT_ORIGIN` (lista separada por comas), con credenciales. Detrás de Caddy hay un solo origen. |
+| Secretos | Solo por variables de entorno (`.env`, `deploy/.env`, nunca en el repo). La API **no arranca** si falta `JWT_SECRET` o `COMPROBANTE_SECRET`. Ya no existen `ADMIN_TOKEN`, `TERMINAL_TOKEN` ni `DEMO_MODE`, y el cliente no tiene tokens. |
+| Proxy | `TRUST_PROXY` (por ejemplo `1` detrás de Caddy) para que el rate limit y la auditoría vean la IP real. |
 
 ## Despliegue (AE4)
 
@@ -62,8 +89,8 @@ cp deploy/.env.deploy.example deploy/.env   # completar (o usar el .env privado 
 |---|---|
 | `docker-compose.deploy.yml` | Override del compose base: proyecto `ombu-deploy`, secretos desde `deploy/.env`, puertos internos solo en `127.0.0.1`, servicio `caddy` |
 | `deploy/Caddyfile` | Único origen: `/api/*` → `api:3000`, resto → `client:80`; headers `nosniff`/`DENY`; `basic_auth` solo en páginas estáticas. `SITE_ADDRESS=:80` (túnel) o un dominio (VM con TLS automático) |
-| `deploy/levantar.sh` | Verifica requisitos, genera `config.js` del cliente con tokens rotados, levanta, espera SQL Server y `/api/health`, inicializa la base solo con `--primera-vez`, abre el túnel |
-| `deploy/.env` | **Privado, nunca se commitea** (`.gitignore`). Contraseñas, tokens y credenciales de acceso |
+| `deploy/levantar.sh` | Verifica requisitos (incluidos `JWT_SECRET` y `COMPROBANTE_SECRET`), genera `config.js` del cliente (sin tokens), levanta, espera SQL Server y `/api/health`, inicializa la base solo con `--primera-vez`, abre el túnel |
+| `deploy/.env` | **Privado, nunca se commitea** (`.gitignore`). Contraseñas, secretos JWT y de comprobante, y credenciales de acceso |
 
 Pruebas automatizadas que no necesitan infraestructura (aisladas, sin base ni red):
 
@@ -110,14 +137,14 @@ Problemas detectados y **no** corregidos en esta entrega, presentados como *obse
 
 | # | Observación | Diagnóstico | Plan |
 |---|---|---|---|
-| 1 | El comprobante `GET /api/despachos/:id/comprobante` responde sin token | No hay control de propietario (IDOR); la terminal lo abre con `window.open`, que no puede enviar `Authorization` | URL firmada temporal (token en Redis con TTL) que sirva también como QR de validación |
-| 2 | CORS acepta cualquier origen | El callback de `cors` termina siempre en `callback(null, true)` (`server/index.js`) | Rechazar orígenes fuera de `CLIENT_ORIGIN`; con Caddy el navegador ya usa un único origen |
+| 1 | El comprobante `GET /api/despachos/:id/comprobante` responde sin token | No hay control de propietario (IDOR); la terminal lo abre con `window.open`, que no puede enviar `Authorization` | **Hecho (etapa 3):** enlace firmado con HMAC y vencimiento de 15 min. Pendiente: QR de validación |
+| 2 | CORS acepta cualquier origen | El callback de `cors` termina siempre en `callback(null, true)` (`server/index.js`) | **Hecho (etapa 3):** solo `CLIENT_ORIGIN`, con credenciales |
 | 3 | Canillas, barriles y stock ejecutan SQL en el controlador | Anti-patrón "Controlador Gordo": mezcla HTTP y datos (Mantenibilidad) | Extraer `services/` y `repositories/` como en el módulo de despachos |
 | 4 | Algunas entradas inválidas terminan en 500 | Lista de estados de canilla distinta del CHECK de la base; número duplicado y tipos de `conectarBarril` sin validar | Validación de esquema en el backend y traducción de errores SQL a 400/409 |
 | 5 | No se puede dar de alta un barril y conectarlo | El modelo no tiene estado `Disponible`; conectar acepta cualquier barril no retirado, incluso uno en uso | Propuesta IB: estado `Disponible`, alta con ID generado, selector en el panel y conectar solo desde `Disponible` |
 | 6 | `/api/health` abre una conexión AMQP en cada llamada | Costo de conexión por sondeo; también devuelve 503 si cae RabbitMQ aunque la API siga operativa | Reusar el canal compartido y separar liveness de readiness |
 | 7 | El Outbox Publisher corre con `setInterval` dentro de la API | Con dos réplicas ambas publicarían los mismos eventos | Proceso propio con una sola instancia, o `UPDLOCK, READPAST` al tomar pendientes |
-| 8 | Tokens fijos por rol, sin JWT | Credenciales compartidas y sin expiración | Login con JWT firmado (expiración, rol, sujeto) |
+| 8 | Tokens fijos por rol, sin JWT | Credenciales compartidas y sin expiración | **Hecho (etapa 3):** usuarios con bcrypt, JWT de 15 min, refresh en cookie httpOnly y permisos por rol |
 | 9 | La "latencia media" de las pruebas de estrés baja al subir la carga | Se calcula como tiempo total ÷ N (inverso del throughput); no hay p95 | **Hecho:** latencia por request con media y p95 en la sección *Rendimiento*; falta reemplazar las pruebas `ae3_*` |
 | 10 | Parte de las pruebas no ejercita código real y no hay E2E | `dia4`/`dia6` validan objetos locales; la pirámide queda sin el 10 % E2E | Reemplazarlas por pruebas con dobles sobre los servicios y sumar E2E del recorrido NFC → despacho → PDF |
 | 11 | CI B01 definido; registry, CD y alta disponibilidad pendientes | Pruebas y build sin publicación en GitHub Actions; primera corrida remota por verificar. Despliegue manual con una sola réplica | Verificar B01 por SHA; después, publicar por digest y evaluar redundancia y healthchecks |

@@ -1,5 +1,6 @@
 const despachoService = require('../services/despachoService');
 const comprobanteService = require('../services/comprobanteService');
+const { firmaValida } = require('../services/comprobanteFirma');
 
 /**
  * Controlador de Despachos y Comprobantes (Delgado: lee req, invoca servicio, responde res)
@@ -43,6 +44,15 @@ const crearDespacho = async (req, res) => {
 
 const obtenerComprobante = async (req, res) => {
     const { id } = req.params;
+
+    // El comprobante es público solo con el enlace firmado que devolvió el despacho (vence en 15 min).
+    if (!/^\d{1,19}$/.test(id) || !firmaValida(id, req.query.exp, req.query.firma)) {
+        return res.status(401).json({
+            ok: false,
+            error: "El enlace del comprobante no es válido o venció.",
+            codigo: "COMPROBANTE_ENLACE_INVALIDO"
+        });
+    }
 
     try {
         const despacho = await despachoService.getDespachoDetalle(id);

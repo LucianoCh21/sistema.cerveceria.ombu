@@ -9,9 +9,35 @@
     <!-- Configuración y Utilitarios Compartidos (F-05, F-21) -->
     <script src="src/config.js"></script>
     <script src="src/utils/escapeHTML.js"></script>
+    <!-- Sesión (etapa 3): JWT en memoria + refresh en cookie httpOnly -->
+    <script src="src/api/auth.js"></script>
 </head>
 <body>
-    <div class="app-container">
+    <!-- Pantalla de login (etapa 3). Se muestra mientras no hay sesión. -->
+    <main id="pantalla-login" class="login-pantalla" hidden>
+        <form id="form-login" class="login-card" autocomplete="on">
+            <div class="brand login-brand">
+                <div class="brand-icon">🍺</div>
+                <div class="brand-text">
+                    <h1>Ombú</h1>
+                    <span>CERVECERÍA DE BARRIO</span>
+                </div>
+            </div>
+            <h2>Ingresar</h2>
+            <label for="login-email" class="form-label">Email</label>
+            <input type="email" id="login-email" class="form-input" autocomplete="username" required>
+            <label for="login-password" class="form-label">Contraseña</label>
+            <input type="password" id="login-password" class="form-input" autocomplete="current-password" required>
+            <p id="login-error" class="alerta alerta-error" role="alert" hidden></p>
+            <button type="submit" id="login-boton" class="btn-primary">Ingresar</button>
+            <p class="login-ayuda">Las terminales de canilla ingresan con su usuario de rol Terminal.</p>
+        </form>
+    </main>
+
+    <!-- Aviso global (403 "No tenés permiso", confirmaciones) -->
+    <div id="aviso-global" class="aviso-global" role="status" aria-live="polite" hidden></div>
+
+    <div class="app-container" id="app-principal" hidden>
         <!-- Barra lateral (Sidebar) -->
         <aside class="sidebar">
             <div class="brand">
@@ -23,17 +49,23 @@
             </div>
 
             <nav class="sidebar-nav">
-                <a href="#" class="nav-link active" id="nav-link-muro">
+                <a href="#" class="nav-link active" id="nav-link-muro" data-permiso="stock.ver">
                     <span>🚰</span> Muro de Canillas
                 </a>
-                <a href="#panel-alta" class="nav-link" id="nav-link-alta">
+                <a href="#panel-alta" class="nav-link" id="nav-link-alta" data-permiso="barriles.operar">
                     <span>➕</span> Alta de Canilla
                 </a>
-                <a href="#" class="nav-link" id="nav-link-stock">
+                <a href="#" class="nav-link" id="nav-link-stock" data-permiso="stock.ver">
                     <span>🛢️</span> Barriles y Stock
                 </a>
-                <a href="#terminal-nfc" class="nav-link" id="nav-link-nfc">
+                <a href="#terminal-nfc" class="nav-link" id="nav-link-nfc" data-permiso="despachos.operar">
                     <span>📲</span> Lecturas NFC (Tap Wall)
+                </a>
+                <a href="#" class="nav-link" id="nav-link-recargas" data-permiso="tarjetas.recargar">
+                    <span>💳</span> Recargas de saldo
+                </a>
+                <a href="#" class="nav-link" id="nav-link-usuarios" data-permiso="usuarios.gestionar">
+                    <span>👥</span> Usuarios
                 </a>
                 <a href="#" class="nav-link" aria-disabled="true" style="opacity: 0.6; cursor: not-allowed;">
                     <span>⚙️</span> Configuración (próximamente)
@@ -57,8 +89,10 @@
                     <span class="separator">/</span>
                     <span class="active" id="breadcrumb-active">Gestión de Canillas</span>
                 </nav>
-                <div class="topbar-actions">
-                    <span>Terminal: <strong>Barra Principal (NFC Habilitado)</strong></span>
+                <div class="topbar-actions usuario-barra">
+                    <span>👤 <strong id="usuario-nombre-barra"></strong> · <span id="usuario-rol-barra" class="badge badge-activa"></span></span>
+                    <button type="button" id="btn-cambiar-password" class="btn-secundario">Cambiar contraseña</button>
+                    <button type="button" id="btn-logout" class="btn-secundario">Cerrar sesión</button>
                 </div>
             </header>
 
@@ -85,7 +119,7 @@
                     </section>
 
                     <!-- Panel Estilizado con Formulario de Alta -->
-                    <section id="panel-alta" class="form-panel">
+                    <section id="panel-alta" class="form-panel" data-permiso="barriles.operar">
                         <div class="panel-header">
                             <h2><span>➕</span> Registrar Nueva Canilla</h2>
                             <p>Configure los parámetros del nuevo grifo para integrarlo al muro de autoservicio NFC.</p>
@@ -195,7 +229,7 @@
                                                 type="text" 
                                                 id="input-nfc-custom" 
                                                 class="form-input" 
-                                                placeholder="UID Físico (ej: A1B2C3D4E5)" 
+                                                placeholder="Leé o pegá el UID (ej: A1B2C3D4E5)" 
                                                 value=""
                                                 aria-label="UID de Tarjeta NFC"
                                                 style="text-align: center; font-family: monospace; font-weight: 700; letter-spacing: 0.1em;"
@@ -204,12 +238,7 @@
                                     </div>
                                 </fieldset>
 
-                                <!-- Tarjetas de Prueba Rápida -->
-                                <fieldset class="canilla-select-group" style="border: none; padding: 0;">
-                                    <legend style="font-size: 0.78rem; color: var(--text-secondary); margin-bottom: 0.5rem;">Tarjetas registradas en base de datos (Click para seleccionar):</legend>
-                                    <div id="preset-cards-list" class="preset-cards-list"></div>
-                                </fieldset>
-
+                                <!-- Etapa 3: la terminal no lista tarjetas; el UID se escribe o se pega como si lo leyera el lector. -->
                                 <!-- Botón de Tap -->
                                 <button type="button" id="btn-tap-nfc" class="btn-tap-nfc">
                                     <span>📲</span> Aproximar Tarjeta (Tap NFC)
@@ -300,6 +329,108 @@
                         </div>
                     </section>
                 </div>
+
+                <!-- VISTA 4: RECARGA DE SALDO (etapa 3, permiso tarjetas.recargar) -->
+                <div id="vista-recargas" class="vista-seccion oculta">
+                    <section class="form-panel">
+                        <div class="panel-header">
+                            <h2><span>💳</span> Recargar saldo</h2>
+                            <p>Se registra el empleado vinculado a tu usuario. El monto lo valida también el servidor.</p>
+                        </div>
+                        <form id="form-recarga" class="form-grid" novalidate>
+                            <div class="form-group">
+                                <label for="recarga-tarjeta" class="form-label">Tarjeta</label>
+                                <select id="recarga-tarjeta" class="form-input" required></select>
+                            </div>
+                            <div class="form-group">
+                                <label for="recarga-monto" class="form-label">Monto ($)</label>
+                                <input type="text" id="recarga-monto" class="form-input" inputmode="decimal" placeholder="Ej: 5000" required>
+                            </div>
+                            <div class="form-group">
+                                <label for="recarga-medio" class="form-label">Medio de pago</label>
+                                <select id="recarga-medio" class="form-input">
+                                    <option>Efectivo</option>
+                                    <option>Débito</option>
+                                    <option>Crédito</option>
+                                    <option>Transferencia</option>
+                                    <option>Billetera Virtual</option>
+                                </select>
+                            </div>
+                            <p id="recarga-mensaje" role="alert" hidden></p>
+                            <button type="submit" id="recarga-boton" class="btn-primary">Registrar recarga</button>
+                        </form>
+                    </section>
+                    <section class="section-canillas">
+                        <div class="section-header"><h2>Tarjetas</h2></div>
+                        <table class="tabla-datos">
+                            <thead><tr><th>UID</th><th>Titular</th><th>Estado</th><th class="num">Saldo</th></tr></thead>
+                            <tbody id="recargas-tarjetas"></tbody>
+                        </table>
+                    </section>
+                </div>
+
+                <!-- VISTA 5: USUARIOS (etapa 3, solo Admin: usuarios.gestionar) -->
+                <div id="vista-usuarios" class="vista-seccion oculta">
+                    <section class="section-canillas">
+                        <div class="section-header"><h2>Usuarios</h2></div>
+                        <p id="usuarios-mensaje" role="alert" hidden></p>
+                        <table class="tabla-datos">
+                            <thead><tr><th>Usuario</th><th>Rol</th><th>Empleado</th><th>Estado</th><th>Último acceso</th><th>Acciones</th></tr></thead>
+                            <tbody id="usuarios-tabla"></tbody>
+                        </table>
+                    </section>
+                    <section class="form-panel">
+                        <div class="panel-header">
+                            <h2><span>➕</span> Nuevo usuario</h2>
+                            <p>Para recargar saldo u operar barriles, el usuario tiene que estar vinculado a un empleado. Una Terminal no se vincula.</p>
+                        </div>
+                        <form id="form-usuario" class="form-grid">
+                            <div class="form-group">
+                                <label for="usuario-nombre" class="form-label">Nombre</label>
+                                <input type="text" id="usuario-nombre" class="form-input" maxlength="120" required>
+                            </div>
+                            <div class="form-group">
+                                <label for="usuario-email" class="form-label">Email</label>
+                                <input type="email" id="usuario-email" class="form-input" maxlength="120" autocomplete="off" required>
+                            </div>
+                            <div class="form-group">
+                                <label for="usuario-rol" class="form-label">Rol</label>
+                                <select id="usuario-rol" class="form-input"></select>
+                            </div>
+                            <div class="form-group">
+                                <label for="usuario-password" class="form-label">Contraseña inicial (mín. 8)</label>
+                                <input type="password" id="usuario-password" class="form-input" minlength="8" autocomplete="new-password" required>
+                            </div>
+                            <div class="form-group">
+                                <label for="usuario-empleado" class="form-label">N.º de empleado (opcional)</label>
+                                <input type="number" id="usuario-empleado" class="form-input" min="1">
+                            </div>
+                            <button type="submit" class="btn-primary">Crear usuario</button>
+                        </form>
+                        <details class="roles-detalle">
+                            <summary>Permisos de cada rol</summary>
+                            <ul id="roles-permisos"></ul>
+                        </details>
+                    </section>
+                </div>
+
+                <!-- Cambio de la contraseña propia -->
+                <dialog id="dialogo-password" class="ticket-modal-card" aria-labelledby="dialogo-password-titulo">
+                    <form id="form-password" class="ticket-modal-content">
+                        <h3 id="dialogo-password-titulo">Cambiar mi contraseña</h3>
+                        <label for="password-actual" class="form-label">Contraseña actual</label>
+                        <input type="password" id="password-actual" class="form-input" autocomplete="current-password" required>
+                        <label for="password-nueva" class="form-label">Contraseña nueva (mín. 8)</label>
+                        <input type="password" id="password-nueva" class="form-input" minlength="8" autocomplete="new-password" required>
+                        <label for="password-repetida" class="form-label">Repetí la nueva</label>
+                        <input type="password" id="password-repetida" class="form-input" minlength="8" autocomplete="new-password" required>
+                        <p id="password-error" class="alerta alerta-error" role="alert" hidden></p>
+                        <div class="ticket-actions">
+                            <button type="submit" class="btn-primary">Guardar</button>
+                            <button type="button" id="password-cancelar" class="btn-cerrar-modal">Cancelar</button>
+                        </div>
+                    </form>
+                </dialog>
 
                 <!-- F-14: Modal de Ticket / Comprobante PDF usando elemento nativo <dialog> -->
                 <dialog id="ticket-modal" class="ticket-modal-card" aria-labelledby="ticket-modal-titulo" aria-modal="true">
@@ -497,7 +628,7 @@
         async function cargarCanillas() {
             mostrarCargando();
             try {
-                const response = await fetch(API_URL);
+                const response = await window.OmbuAuth.fetch(API_URL);
                 if (!response.ok) {
                     throw new Error(`El servidor respondió con código ${response.status} (${response.statusText || 'Error en la petición'})`);
                 }
@@ -527,11 +658,9 @@
             };
 
             const headers = { 'Content-Type': 'application/json' };
-            const adminToken = window.OMBU_CONFIG?.ADMIN_TOKEN;
-            if (adminToken) headers.Authorization = 'Bearer ' + adminToken;
 
             try {
-                const response = await fetch(API_URL, {
+                const response = await window.OmbuAuth.fetch(API_URL, {
                     method: 'POST',
                     headers,
                     body: JSON.stringify(datos)
@@ -563,9 +692,13 @@
         const navAlta = document.getElementById('nav-link-alta');
         const navNfc = document.getElementById('nav-link-nfc');
         const navStock = document.getElementById('nav-link-stock');
+        const navRecargas = document.getElementById('nav-link-recargas');
+        const navUsuarios = document.getElementById('nav-link-usuarios');
         const vistaMuro = document.getElementById('vista-muro-gestion');
         const vistaNfc = document.getElementById('vista-terminal-nfc');
         const vistaStock = document.getElementById('vista-stock');
+        const vistaRecargas = document.getElementById('vista-recargas');
+        const vistaUsuarios = document.getElementById('vista-usuarios');
         const breadcrumbActive = document.getElementById('breadcrumb-active');
 
         function activarVista(vista) {
@@ -575,12 +708,16 @@
             vistaMuro.classList.add('oculta');
             vistaNfc.classList.add('oculta');
             if(vistaStock) vistaStock.classList.add('oculta');
+            vistaRecargas.classList.add('oculta');
+            vistaUsuarios.classList.add('oculta');
             
             // Limpiar active de navs
             navMuro?.classList.remove('active');
             navAlta?.classList.remove('active');
             navNfc?.classList.remove('active');
             navStock?.classList.remove('active');
+            navRecargas?.classList.remove('active');
+            navUsuarios?.classList.remove('active');
 
             if (vista === 'nfc') {
                 vistaNfc.classList.remove('oculta');
@@ -594,12 +731,26 @@
                 if (window.dashboardStock && typeof window.dashboardStock.cargarStock === 'function') {
                     window.dashboardStock.cargarStock();
                 }
+            } else if (vista === 'recargas') {
+                vistaRecargas.classList.remove('oculta');
+                navRecargas?.classList.add('active');
+                if (breadcrumbActive) breadcrumbActive.textContent = 'Recargas de saldo';
+                window.paginaRecargas?.activar();
+            } else if (vista === 'usuarios') {
+                vistaUsuarios.classList.remove('oculta');
+                navUsuarios?.classList.add('active');
+                if (breadcrumbActive) breadcrumbActive.textContent = 'Usuarios';
+                window.paginaUsuarios?.activar();
             } else {
                 vistaMuro.classList.remove('oculta');
                 navMuro?.classList.add('active');
                 if (breadcrumbActive) breadcrumbActive.textContent = 'Gestión de Canillas';
+                cargarCanillas();
             }
         }
+
+        // La sesión (src/pages/sesion.js) abre la vista inicial según el rol.
+        window.ombuNavegar = activarVista;
 
         navMuro?.addEventListener('click', (e) => {
             e.preventDefault();
@@ -607,11 +758,12 @@
             window.scrollTo(0, 0);
         });
         navAlta?.addEventListener('click', () => { activarVista('muro'); });
+        navRecargas?.addEventListener('click', (e) => { e.preventDefault(); activarVista('recargas'); });
+        navUsuarios?.addEventListener('click', (e) => { e.preventDefault(); activarVista('usuarios'); });
         navNfc?.addEventListener('click', (e) => { e.preventDefault(); activarVista('nfc'); });
         navStock?.addEventListener('click', (e) => { e.preventDefault(); activarVista('stock'); });
 
-        // Carga inicial de canillas
-        document.addEventListener('DOMContentLoaded', cargarCanillas);
+        // Etapa 3: las canillas se cargan al entrar al muro, después del login (no hay datos públicos).
     </script>
 
     <!-- Gestor de Comprobantes Digitales PDF (Día 5) -->
@@ -620,5 +772,8 @@
     <script src="src/terminalNfc.js"></script>
     <!-- Módulo Visual del Dashboard de Stock -->
     <script src="src/pages/dashboardStock.js" type="module"></script>
+    <script src="src/pages/recargas.js"></script>
+    <script src="src/pages/usuarios.js"></script>
+    <script src="src/pages/sesion.js"></script>
 </body>
 </html>

@@ -31,6 +31,8 @@ const urlBase = (base) => {
 // La API tiene que apuntar a la base de prueba ANTES de cargar config/db.
 process.env.DATABASE_URL = urlBase(BASE_TEST);
 process.env.DATABASE_SSL = 'false';
+process.env.JWT_SECRET = 'jwt-integracion-0123456789-0123456789-abc';
+process.env.COMPROBANTE_SECRET = 'comprobante-integracion-0123456789-012345';
 
 // ---- Doble de Redis (sesiones NFC + idempotencia + caché) ----
 const redis = new Map();
@@ -54,7 +56,14 @@ install('../config/redis', {
         return v ? JSON.parse(v) : null;
     },
     setNfcSession: async () => true,
-    getRedisClient: () => ({ del: async () => 1 })
+    getRedisClient: () => ({ del: async () => 1 }),
+    guardarRefresh: async (hash, idUsuario) => { redis.set(`auth:refresh:${hash}`, idUsuario); },
+    consumirRefresh: async (hash) => {
+        const id = redis.get(`auth:refresh:${hash}`);
+        redis.delete(`auth:refresh:${hash}`);
+        return id === undefined ? null : { id_usuario: id };
+    },
+    revocarRefreshDeUsuario: async () => 0
 });
 
 let disponible = false;
@@ -62,6 +71,9 @@ let db;            // config/db (pool de la API, apuntando a ombu_test)
 let sqlTest;       // cliente directo a ombu_test (numeric llega como Number: el parser de config/db es global)
 let despachoController;
 let barrilController;
+let authService;
+let recargaService;
+let usuarioService;
 
 const abrirSesion = (uid, idCanilla) => redis.set(`nfc:${uid}`, JSON.stringify({ id_canilla: idCanilla, cliente_nombre: 'Test' }));
 
@@ -85,7 +97,8 @@ const despachar = async ({ uid, idCanilla, idFormato = 1 }) => {
 
 const conectar = async (idBarril, idCanilla) => {
     const res = fakeRes();
-    await barrilController.conectarBarril({ body: { id_barril: idBarril, id_canilla: idCanilla, id_empleado_conexion: 1 } }, res);
+    // El empleado sale del usuario logueado (JWT): empleado 1, Encargado.
+    await barrilController.conectarBarril({ body: { id_barril: idBarril, id_canilla: idCanilla }, usuario: { id: 1, id_empleado: 1 } }, res);
     return res;
 };
 
@@ -108,7 +121,7 @@ const competirTrasBloqueo = async (sqlBloqueo, params, operaciones) => {
     }
 };
 
-describe('Integración PostgreSQL (etapa 2)', () => {
+describe('Integración PostgreSQL (etapas 2 y 3)', () => {
     before(async () => {
         const admin = new Client({ connectionString: urlAdmin(), connectionTimeoutMillis: 2000 });
         try {
@@ -132,6 +145,9 @@ describe('Integración PostgreSQL (etapa 2)', () => {
         db = require('../config/db');
         despachoController = require('../controllers/despachoController');
         barrilController = require('../controllers/barrilController');
+        authService = require('../services/authService');
+        recargaService = require('../services/recargaService');
+        usuarioService = require('../services/usuarioService');
         disponible = true;
     });
 
@@ -159,6 +175,7 @@ describe('Integración PostgreSQL (etapa 2)', () => {
         assert.equal(res.body.importe, 1950);
         assert.equal(res.body.mililitros_servidos, 250);
         assert.ok(res.body.fecha_hora instanceof Date);
+        assert.match(res.body.comprobante_url, new RegExp(`^/api/despachos/${res.body.id_despacho}/comprobante\\?exp=\\d+&firma=`));
 
         const tarjeta = await uno("SELECT saldo_actual FROM tarjetanfc WHERE id_tarjeta = 'A1B2C3D4E5'");
         assert.equal(tarjeta.saldo_actual, 4550);
@@ -256,5 +273,82 @@ describe('Integración PostgreSQL (etapa 2)', () => {
         assert.equal(res.statusCode, 204);
         const b = await uno('SELECT estado, fecha_conexion, fecha_desconexion FROM barril WHERE id_barril = 9');
         assert.deepEqual(b, { estado: 'Retirado', fecha_conexion: null, fecha_desconexion: null });
+    });
+
+    it('seguridad: alta de usuarios con bcrypt, login real, bloqueo en la tabla usuario y auditoría', async (t) => {
+        if (!disponible) return t.skip('Postgres no disponible');
+        // Arrange: un Admin (vinculado al empleado 1) da de alta a una Cajera (empleado 2)
+        const admin = { id: null, ip: '127.0.0.1' };
+        const creado = await usuarioService.crear(admin, { nombre: 'Admin Test', email: 'Admin@Test.Ombu', rol: 'Admin', password: 'clave-admin-123', id_empleado: 1 });
+        const cajera = await usuarioService.crear({ id: creado.id_usuario, ip: '127.0.0.1' },
+            { nombre: 'Cajera Test', email: 'cajera@test.ombu', rol: 'Cajero', password: 'clave-cajera-123', id_empleado: 2 });
+        const hash = await uno('SELECT password_hash FROM usuario WHERE id_usuario = $1', [cajera.id_usuario]);
+        assert.match(hash.password_hash, /^\$2[aby]\$12\$/, 'bcrypt con costo 12');
+        await assert.rejects(usuarioService.crear(admin, { nombre: 'Otro', email: 'CAJERA@test.ombu', rol: 'Cajero', password: 'clave-otra-1234' }),
+            { status: 409, codigo: 'EMAIL_EN_USO' });
+
+        // Act 1: login correcto (email sin distinguir mayúsculas)
+        const sesion = await authService.login({ email: 'admin@test.ombu', password: 'clave-admin-123', ip: '127.0.0.1' });
+        assert.deepEqual(sesion.usuario.permisos.length, 8);
+
+        // Act 2: 5 intentos fallidos de la cajera → bloqueo real en la tabla
+        for (let i = 0; i < 4; i++) {
+            await assert.rejects(authService.login({ email: 'cajera@test.ombu', password: 'mala-clave-0', ip: '127.0.0.2' }), { status: 401 });
+        }
+        await assert.rejects(authService.login({ email: 'cajera@test.ombu', password: 'mala-clave-0', ip: '127.0.0.2' }), { status: 423 });
+        await assert.rejects(authService.login({ email: 'cajera@test.ombu', password: 'clave-cajera-123', ip: '127.0.0.2' }), { status: 423 });
+        const bloqueo = await uno("SELECT EXTRACT(EPOCH FROM (bloqueado_hasta - now())) / 60 AS min FROM usuario WHERE id_usuario = $1", [cajera.id_usuario]);
+        assert.ok(bloqueo.min > 14 && bloqueo.min <= 15, `bloqueo de ${bloqueo.min} min`);
+
+        // Act 3: el Admin resetea la contraseña → se desbloquea
+        await usuarioService.resetearPassword({ id: creado.id_usuario, ip: '127.0.0.1' }, String(cajera.id_usuario), { password: 'clave-nueva-456' });
+        const otraVez = await authService.login({ email: 'cajera@test.ombu', password: 'clave-nueva-456', ip: '127.0.0.2' });
+        assert.equal(otraVez.usuario.rol, 'Cajero');
+
+        // Assert: auditoría en la tabla
+        const audit = await sqlTest.query("SELECT accion, resultado FROM auditoria_acceso ORDER BY id_auditoria");
+        const acciones = audit.rows.map((r) => `${r.accion}:${r.resultado}`);
+        assert.ok(acciones.includes('login:ok'));
+        assert.ok(acciones.includes('login_fallido:401'));
+        assert.ok(acciones.includes('login_fallido_bloqueo:401'));
+        assert.ok(acciones.includes('login_bloqueado:401'));
+        assert.ok(acciones.includes('usuario_reset_password:ok'));
+    });
+
+    it('recarga real: suma el saldo, registra la recarga con el empleado que cobró, todo en una transacción', async (t) => {
+        if (!disponible) return t.skip('Postgres no disponible');
+        // Arrange
+        const antes = await uno("SELECT saldo_actual FROM tarjetanfc WHERE id_tarjeta = 'F6G7H8I9J0'");
+        const recargasAntes = await contar('recarga');
+        // Act: la cajera (empleado 2) cobra $1500,50 por transferencia
+        const r = await recargaService.recargar({ idTarjeta: 'F6G7H8I9J0', monto: '1500.50', medioPago: 'Transferencia', usuario: { id: 2, id_empleado: 2 } });
+        // Assert
+        assert.equal(r.saldo_actual, antes.saldo_actual + 1500.5);
+        const fila = await uno('SELECT id_tarjeta, id_empleado, monto, medio_pago FROM recarga WHERE id_recarga = $1', [r.id_recarga]);
+        assert.deepEqual(fila, { id_tarjeta: 'F6G7H8I9J0', id_empleado: 2, monto: 1500.5, medio_pago: 'Transferencia' });
+        assert.equal(await contar('recarga'), recargasAntes + 1);
+
+        // Tarjeta inexistente y usuario sin empleado: nada cambia
+        await assert.rejects(recargaService.recargar({ idTarjeta: 'NOEXISTE', monto: 10, medioPago: 'Efectivo', usuario: { id_empleado: 2 } }), { status: 404 });
+        await assert.rejects(recargaService.recargar({ idTarjeta: 'F6G7H8I9J0', monto: 10, medioPago: 'Efectivo', usuario: { id_empleado: null } }), { status: 409 });
+        assert.equal(await contar('recarga'), recargasAntes + 1);
+    });
+
+    it('recarga y despacho en paralelo sobre la misma tarjeta: el saldo final es exacto', async (t) => {
+        if (!disponible) return t.skip('Postgres no disponible');
+        // Arrange: tarjeta A1 con $5000; canilla 4 (barril 4, 50 L)
+        await sqlTest.query("UPDATE tarjetanfc SET saldo_actual = 5000 WHERE id_tarjeta = 'A1B2C3D4E5'");
+        const precio = (await uno('SELECT precio FROM preciocerveza WHERE id_cerveza = 4 AND id_formato = 1 AND vigente_hasta IS NULL')).precio;
+        abrirSesion('A1B2C3D4E5', 4);
+        // Act: otra sesión retiene la tarjeta para que lleguen juntos
+        const [desp, rec] = await competirTrasBloqueo("SELECT 1 FROM tarjetanfc WHERE id_tarjeta = $1 FOR UPDATE", ['A1B2C3D4E5'], [
+            () => despachar({ uid: 'A1B2C3D4E5', idCanilla: 4, idFormato: 1 }),
+            () => recargaService.recargar({ idTarjeta: 'A1B2C3D4E5', monto: 1000, medioPago: 'Efectivo', usuario: { id_empleado: 2 } })
+        ]);
+        // Assert
+        assert.equal(desp.statusCode, 201, JSON.stringify(desp.body));
+        assert.ok(rec.id_recarga);
+        const final = await uno("SELECT saldo_actual FROM tarjetanfc WHERE id_tarjeta = 'A1B2C3D4E5'");
+        assert.equal(final.saldo_actual, 5000 + 1000 - precio);
     });
 });

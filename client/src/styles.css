@@ -1448,3 +1448,75 @@ body {
     }
 }
 
+
+/* ==========================================================================
+   Etapa 3 · Sesión, login, recargas y usuarios
+   ========================================================================== */
+[hidden] { display: none !important; }
+
+.login-pantalla {
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 1.5rem;
+    background: var(--bg-main);
+}
+.login-card {
+    width: 100%;
+    max-width: 380px;
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+    padding: 2rem;
+    background: var(--bg-card);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-md);
+}
+.login-card h2 { margin: 0.5rem 0; color: var(--text-primary); }
+.login-brand { margin-bottom: 0.5rem; }
+.login-ayuda { font-size: 0.8rem; color: var(--text-muted); margin: 0.5rem 0 0; }
+.form-label { font-size: 0.88rem; font-weight: 600; color: var(--text-primary); }
+
+.usuario-barra { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; }
+.btn-secundario {
+    background: transparent;
+    color: var(--text-primary);
+    border: 1px solid var(--border-light);
+    border-radius: var(--radius-sm);
+    padding: 0.4rem 0.8rem;
+    font-size: 0.82rem;
+    cursor: pointer;
+}
+.btn-secundario:hover:not(:disabled) { border-color: var(--primary); color: var(--primary-light); }
+.btn-secundario:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.aviso-global {
+    position: fixed;
+    top: 1rem;
+    right: 1rem;
+    z-index: 1000;
+    max-width: 360px;
+    padding: 0.85rem 1.1rem;
+    background: var(--bg-card);
+    color: var(--text-primary);
+    border: 1px solid var(--primary);
+    border-radius: var(--radius-md);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+}
+
+.tabla-datos { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+.tabla-datos th, .tabla-datos td {
+    padding: 0.6rem 0.5rem;
+    border-bottom: 1px solid var(--border-color);
+    text-align: left;
+    vertical-align: middle;
+    color: var(--text-primary);
+}
+.tabla-datos th { color: var(--text-secondary); font-weight: 600; }
+.tabla-datos .num { text-align: right; }
+.tabla-datos .acciones { display: flex; gap: 0.4rem; flex-wrap: wrap; }
+.tabla-datos select.form-input { padding: 0.3rem 0.4rem; }
+.mono { font-family: monospace; }
+.roles-detalle { margin-top: 1rem; color: var(--text-secondary); font-size: 0.85rem; }
+#dialogo-password .ticket-modal-content { display: flex; flex-direction: column; gap: 0.5rem; }

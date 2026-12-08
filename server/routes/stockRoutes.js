@@ -1,8 +1,8 @@
 const express = require('express');
 const router = express.Router();
+const { autorizar } = require('../middleware/auth');
 const stockController = require('../controllers/stockController');
 
-// Ruta GET /resumen apuntando a stockController.getStockResumen
-router.get('/resumen', stockController.getStockResumen);
+router.get('/resumen', autorizar('stock.ver'), stockController.getStockResumen);
 
 module.exports = router;
