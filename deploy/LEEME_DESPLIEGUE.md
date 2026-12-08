@@ -1,93 +1,163 @@
-# Despliegue de Cervecería Ombú en 3 pasos
+# Despliegue de Cervecería Ombú
 
-Todo corre en tu laptop con Docker y queda publicado en una URL pública `https://….trycloudflare.com` mediante Cloudflare Tunnel. No hace falta abrir puertos en el router ni tener cuenta en Cloudflare.
+La base está en **Supabase**. En la máquina que publica solo corren la API, el worker, Redis, RabbitMQ, el cliente y Caddy (`docker-compose.deploy.yml`). Hay dos modos:
 
-**Requisitos:**
-- Docker funcionando, con `docker compose` **v2**.
-- `cloudflared` instalado.
-- Unos **3 GB de RAM libres**.
+1. **Túnel (principal):** una notebook con Docker publica en `https://….trycloudflare.com` con Cloudflare Tunnel. No hace falta abrir puertos ni tener cuenta en Cloudflare.
+2. **VM (opcional):** una VM con dominio (por ejemplo, Azure for Students) y HTTPS automático.
+
+**Requisitos (túnel):**
+- Docker con `docker compose` **v2**.
+- `cloudflared`.
+- `jq`, para el smoke test.
+- Unos **1,5 GB de RAM libres**.
 - En **Windows**, todo (repo, comandos y `cloudflared`) va **dentro de WSL** (Ubuntu).
+
+## 0. Antes, en Supabase (una sola vez, lo hace el equipo)
+
+1. Correr las migraciones (`db/postgres/README.md`), en orden **001 → 006 → 090**. Si la base ya tenía hasta la 005: correr **006** y después **de nuevo 090**.
+2. El rol `ombu_app` tiene que tener **login** con contraseña (se crea a mano antes de la 090).
+3. Copiar la cadena del **Session pooler**, que usa el puerto 5432 y el usuario `ombu_app.<project-ref>`. Es la `DATABASE_URL`.
+4. **Crear los usuarios del panel**, uno por rol. Se puede hacer desde cualquier máquina con el repo, sin levantar nada:
+   ```bash
+   cd server && npm ci
+   DATABASE_URL='<cadena del Session pooler>' DATABASE_SSL=true npm run crear-usuario
+   ```
+   - Admin y Encargado van vinculados a un empleado Encargado; el Cajero, a un empleado Cajero; la Terminal, sin empleado.
+   - Las contraseñas se pasan en privado, nunca por el repo ni por el chat.
+
+El deploy **nunca** corre migraciones ni crea usuarios.
 
 ## 1. Traer el código y el `.env`
 
 ```bash
 cd ~/sistema.cerveceria.ombu          # en Windows: el clon dentro de WSL, NO en /mnt/c/...
-git fetch origin
-git checkout feature/iso25010-luciano
-git pull
+git fetch origin && git checkout final && git pull
 ```
 
-Guardá el archivo `.env` que te pasaron **en privado** como `deploy/.env`, en la misma carpeta que este LEEME. No lo subas a git: ya está en `.gitignore`.
+Hay dos formas de tener el `.env`:
+- **Nuevo:**
+  ```bash
+  ./deploy/generar_env_vm.sh --tunel        # deploy/runtime/tunel.env con secretos nuevos (no los muestra)
+  nano deploy/runtime/tunel.env             # completar DATABASE_URL
+  mv deploy/runtime/tunel.env deploy/.env
+  ```
+- **El del equipo:** guardalo como `deploy/.env`. Te lo pasan en privado.
+
+`deploy/.env` **no se sube a git** (`.gitignore`). La plantilla, solo con los nombres de las variables, es `deploy/.env.deploy.example`.
 
 ## 2. Levantar
 
-- **Primera vez en esta laptop** (crea y carga la base; pide escribir `BORRAR`):
-  ```bash
-  ./deploy/levantar.sh --primera-vez
-  ```
-- **Todas las demás veces** (conserva los datos):
-  ```bash
-  ./deploy/levantar.sh
-  ```
-
-La primera vez tarda varios minutos, porque descarga la imagen de SQL Server (~1,6 GB) y construye la API.
-
-## 3. Abrir la URL
-
-Al final, el script imprime un recuadro `CERVECERÍA OMBÚ PUBLICADA` con la **URL**. Entrá con el usuario `tribunal` y la contraseña `BASIC_AUTH_PASSWORD` de `deploy/.env`.
-
-- **La URL cambia cada vez que se reinicia el túnel.** Pasale al profesor la que esté activa.
-- Para apagar: `./deploy/apagar.sh`. Apaga el túnel y los contenedores **sin borrar los datos**.
-
-## Volver la demo al estado inicial (sin borrar nada)
-
-Después de ensayar, las tarjetas se quedan sin saldo y los barriles bajan. Con el stack levantado:
-
 ```bash
-./deploy/reset-demo.sh        # pide confirmación (s)
-./deploy/reset-demo.sh -y     # sin preguntar
+./deploy/levantar.sh --primera-vez    # la primera vez en esta máquina: además verifica la base
+./deploy/levantar.sh                  # todas las demás veces
 ```
 
-- Vuelve a la semilla: saldos (`A1B2C3D4E5` = $6500, `F6G7H8I9J0` = $5000), barriles 1–7 en las canillas 1–7 con 50 L (el 1 con 49,5 L), canillas 1–7 `Activa` y 8–10 `Inactiva`. También limpia la caché del muro y las sesiones NFC.
-- **No** borra el historial de despachos ni la base, y **no** usa `--primera-vez`. Se puede correr las veces que haga falta y no hace falta reiniciar el túnel (la URL no cambia).
-- Con esos saldos alcanzan **5 Medias Pintas**: 3 con la primera tarjeta y 2 con la segunda. Si todas son Cruz Diablo ($2200), la primera tarjeta llega solo a 2.
+- `--primera-vez` **no crea ni borra nada**. Solo verifica que la base responda y que tenga la tabla `usuario`. También avisa si falta la migración 006 o si no hay usuarios.
+- Al final aparece el recuadro `CERVECERÍA OMBÚ PUBLICADA` con la **URL**.
+- **La URL del túnel cambia cada vez que se reinicia el túnel.** Pasá la que esté activa.
+- Se ingresa con un usuario del panel.
+- **Basic auth:** viene apagado. Si querés que las páginas pidan además usuario y contraseña, completá `BASIC_AUTH_USER` y `BASIC_AUTH_PASSWORD` en `deploy/.env` y volvé a levantar.
+- **Apagar:** `./deploy/apagar.sh`. Apaga el túnel y los contenedores; la base, en Supabase, no se toca.
+
+## 3. Probar (smoke test)
+
+Guardá las credenciales de prueba en un archivo **fuera del repo**, por ejemplo `deploy/runtime/smoke.env` (permisos 600):
+
+```bash
+SMOKE_ADMIN_EMAIL=...        SMOKE_ADMIN_PASSWORD=...
+SMOKE_ENCARGADO_EMAIL=...    SMOKE_ENCARGADO_PASSWORD=...
+SMOKE_CAJERO_EMAIL=...       SMOKE_CAJERO_PASSWORD=...
+SMOKE_TERMINAL_EMAIL=...     SMOKE_TERMINAL_PASSWORD=...
+```
+
+(Una variable por línea.) Después:
+
+```bash
+./deploy/smoke-test.sh --credenciales deploy/runtime/smoke.env              # usa la URL del último levantar.sh
+./deploy/smoke-test.sh --credenciales deploy/runtime/smoke.env https://…   # o una URL explícita
+```
+
+**Qué recorre:**
+- health y cabeceras de seguridad;
+- login de los 4 roles y `/me`;
+- 401 sin token y con usuario inexistente;
+- 403 por rol;
+- resumen de stock y su caché;
+- tap NFC;
+- un **despacho de prueba** (Media Pinta en la canilla 1 con `A1B2C3D4E5`; se cambia con `SMOKE_TARJETA`, `SMOKE_CANILLA` y `SMOKE_FORMATO`) y su repetición con la misma `Idempotency-Key`;
+- el comprobante firmado y el movimiento de stock del despacho;
+- refresh y logout.
+
+**A tener en cuenta:**
+- Termina con `Resultado: N OK, 0 FALLA`.
+- El despacho es real: descuenta saldo y litros.
+- No muestra contraseñas ni tokens.
+- Hace 6 logins, y el límite es 10 por minuto por IP. Si lo corrés dos veces seguidas, espera un minuto solo.
+
+## Volver la demo al estado inicial (sin borrar historial)
+
+```bash
+./deploy/reset-demo.sh        # pide escribir RESTAURAR
+```
+
+**Qué hace**, en una sola transacción y con `psql` en un contenedor efímero contra `DATABASE_URL`:
+- vuelve a la semilla los saldos (`A1B2C3D4E5` = $6500, `F6G7H8I9J0` = $5000), los barriles 1–7 conectados en las canillas 1–7 con 50 L (el 1 con 49,5 L), las canillas 1–7 `Activa` y las 8–10 `Inactiva`;
+- usa las funciones de stock (desconectar, ajustar, conectar) con el motivo "Reset de demo", así que **cada cambio queda en el historial de movimientos**;
+- también limpia la caché del resumen y las sesiones NFC en Redis.
+
+**No borra** despachos, recargas, movimientos ni usuarios. Se puede correr las veces que haga falta.
 
 ---
 
-## ¿Cómo sé que funciona?
+## Modo VM (opcional)
 
-1. El script termina con el recuadro `CERVECERÍA OMBÚ PUBLICADA`.
-2. `https://<URL>/api/health` responde `{"ok":true,...}`.
-3. En el navegador (después del usuario y la contraseña) se ve el muro de canillas, y la terminal NFC lista 2 tarjetas.
+Sirve si hay una VM con IP pública (Ubuntu 24.04, 2 GB de RAM alcanzan) y un dominio que apunte a ella, con los puertos 80 y 443 abiertos.
 
-⚠️ **Nunca** uses `docker compose down -v`, porque borra la base. **No** vuelvas a usar `--primera-vez` después de cargar datos de la demo.
+```bash
+./deploy/generar_env_vm.sh <dominio> <email>    # deploy/runtime/vm.env; completar DATABASE_URL a mano
+./deploy/desplegar_vm.sh <IP> <dominio> <email> [rama]
+```
+
+`desplegar_vm.sh` prepara la VM por SSH (Docker, jq, swap, clon del repo), copia el `.env` y levanta con `--vm --primera-vez`. Caddy saca el certificado de Let's Encrypt solo.
 
 ---
 
-## Problemas frecuentes la primera vez
+## Problemas frecuentes
+
+### `La API no quedó sana` / `postgres: caido`
+
+- Corré `./deploy/levantar.sh --primera-vez`: muestra el error exacto de la base.
+- Revisá `DATABASE_URL`:
+  - tiene que ser la cadena del **Session pooler** (puerto 5432, usuario `ombu_app.<project-ref>`), no la conexión directa (IPv6);
+  - la contraseña, con caracteres especiales codificados (`@` → `%40`);
+  - `DATABASE_SSL=true`.
+- `no existe la tabla usuario`: faltan las migraciones en Supabase (paso 0).
+
+### `rabbitmq: caido` después de cambiar `RABBITMQ_PASS`
+
+- RabbitMQ guarda el usuario la primera vez que arranca: si después cambiás la contraseña en `deploy/.env`, el volumen conserva la vieja.
+- **Solución:** volvé a la contraseña anterior.
+- Si no la tenés, borrá **solo** el volumen de RabbitMQ del deploy (`docker volume rm ombu-deploy_rabbitmq_data`, con el stack apagado). Solo tiene la cola de eventos: la base está en Supabase.
 
 ### `permission denied while trying to connect to the docker API` / `Docker no responde…`
 
 - **Linux:**
-  1. `sudo usermod -aG docker $USER`.
-  2. Cerrá sesión y volvé a entrar (o abrí una terminal nueva).
-  3. `docker ps` tiene que andar sin `sudo`.
+  1. Corré `sudo usermod -aG docker $USER`.
+  2. Cerrá la sesión y volvé a entrar.
+  3. Comprobá que `docker ps` ande sin `sudo`.
 - **Windows (WSL):**
   1. Abrí Docker Desktop y esperá a que diga *Engine running*.
-  2. Andá a *Settings → Resources → WSL integration* y activá tu distro (Ubuntu).
-  3. Cerrá y volvé a abrir la terminal de WSL.
-- Confirmá con `docker ps`.
+  2. En *Settings → Resources → WSL integration*, activá tu distro.
+  3. Reabrí la terminal de WSL.
 
-### `Falta 'docker compose' v2` (docker compose v1 vs v2)
+### `Falta 'docker compose' v2`
 
-- El script usa **`docker compose`** (con espacio, v2). El viejo **`docker-compose`** (con guion, v1.x) **no sirve**.
-- Verificá con `docker compose version`: tiene que decir `v2.x`.
-- **Linux (Ubuntu):** `sudo apt-get install -y docker-compose-v2`.
-- **Docker Desktop:** ya lo trae; si no, actualizalo.
+- El script usa **`docker compose`** (con espacio, v2). El viejo `docker-compose` v1 no sirve.
+- En Ubuntu: `sudo apt-get install -y docker-compose-v2`.
 
 ### `No se encontró 'cloudflared'`
 
-Se instala **en el mismo lugar donde corrés el script**. En Windows eso es dentro de WSL: el `cloudflared` de Windows (`winget`) no lo ve WSL.
+Se instala **donde corrés el script** (en Windows, dentro de WSL):
 
 ```bash
 curl -fL -o /tmp/cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
@@ -95,53 +165,16 @@ sudo dpkg -i /tmp/cloudflared.deb
 cloudflared --version
 ```
 
-En macOS: `brew install cloudflared`. Para probar sin túnel (solo local): `./deploy/levantar.sh --sin-tunel`.
+En macOS: `brew install cloudflared`. Para probar sin túnel: `./deploy/levantar.sh --sin-tunel` (queda en `http://127.0.0.1:8088`).
 
-### `port is already allocated` / `address already in use`
+### `port is already allocated`
 
-- El stack **no usa los puertos 80 ni 8081**. Publica todo **solo en `127.0.0.1`**, en estos puertos:
+- Solo Caddy publica puertos: `127.0.0.1:8088` y `127.0.0.1:8443` en modo túnel.
+- Si están ocupados, cambialos en `deploy/.env` (por ejemplo, `CADDY_HTTP_PORT=127.0.0.1:8089`).
+- El stack de desarrollo puede quedar levantado al mismo tiempo: los nombres de contenedor no chocan.
 
-  | Servicio | Puerto local |
-  |---|---|
-  | Caddy (entrada del túnel) | 8088 |
-  | Caddy HTTPS | 8443 |
-  | API | 13000 |
-  | SQL Server | 14330 |
-  | RabbitMQ | 15680 |
-  | Panel de RabbitMQ | 15690 |
-  | Redis | 16380 |
-  | Cliente | 18080 |
+### Windows: todo dentro de WSL
 
-- Si alguno está ocupado:
-  1. Fijate quién lo usa: Linux/WSL `ss -ltnp | grep 8088`; Windows (PowerShell) `netstat -ano | findstr 8088`.
-  2. Cerrá ese programa, o cambiá el puerto en `deploy/.env`. Por ejemplo, `CADDY_HTTP_PORT=127.0.0.1:8089`.
-  3. Volvé a correr el script.
-- Si el choque es con otro stack de este proyecto (`container name "/sqlserver" is already in use`), detené el de desarrollo **sin borrar datos**: `docker compose down` (sin `-v`) en la raíz del repo.
-
-### Poca RAM: `SQL Server no arrancó a tiempo`, contenedores que se reinician, o la PC se pone lenta
-
-- SQL Server necesita unos **2 GB** y el stack completo unos **3 GB**.
-- Cerrá el navegador con muchas pestañas, el IDE y otros contenedores (`docker ps`).
-- **Windows:** WSL limita la memoria. Creá o editá `C:\Users\<vos>\.wslconfig` con:
-  ```ini
-  [wsl2]
-  memory=6GB
-  swap=4GB
-  ```
-  Después, en PowerShell: `wsl --shutdown`, reabrí Docker Desktop y volvé a correr el script.
-- Logs: `docker compose -p ombu-deploy logs sqlserver`.
-
-### Windows: correr todo dentro de WSL
-
-- **Git Bash o PowerShell no sirven** para este script. Usá una terminal de **Ubuntu (WSL)**.
-- Cloná el repo **dentro de WSL** (`~/`), no en `/mnt/c/...`. Ahí es más rápido y evita problemas de permisos y de fin de línea.
-- `bash\r: No such file or directory` o `$'\r': command not found` aparecen si el repo se clonó desde Windows con fin de línea CRLF. Volvé a clonarlo dentro de WSL.
-- Si el script dice que `deploy/.env` tiene fin de línea de Windows (CRLF), por ejemplo porque se guardó con el Bloc de notas, corregilo con `sed -i 's/\r$//' deploy/.env`.
-
-### Otros mensajes del script
-
-| Mensaje | Qué hacer |
-|---|---|
-| `Falta deploy/.env` | Guardá el archivo privado como `deploy/.env` |
-| `La API no quedó sana` | Primera vez en esta laptop: `./deploy/levantar.sh --primera-vez`. Si no, revisá `docker compose -p ombu-deploy logs api` |
-| `cloudflared no devolvió una URL` | ¿Hay internet? Revisá `deploy/runtime/cloudflared.log`, corré `./deploy/apagar.sh` y después `./deploy/levantar.sh` |
+- Git Bash y PowerShell no sirven para estos scripts.
+- Cloná el repo dentro de WSL (`~/`), no en `/mnt/c/...`.
+- Si `deploy/.env` tiene fin de línea de Windows (CRLF), el script lo avisa. Corregilo con `sed -i 's/\r$//' deploy/.env`.
