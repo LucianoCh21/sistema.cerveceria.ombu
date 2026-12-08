@@ -1,5 +1,5 @@
-// Unitarias con dobles (patrón AAA): conectar/retirar barril invalidan la caché
-// del resumen de stock sólo después de confirmar el cambio en la base.
+// Unitarias con dobles (patrón AAA): las operaciones de stock invalidan la caché del
+// resumen (stock:resumen:cervezas) solo después de confirmar el cambio en la base.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
@@ -8,11 +8,11 @@ const install = (path, exports) => {
     const id = require.resolve(path);
     require.cache[id] = { id, filename: id, loaded: true, exports };
 };
-// Cliente falso de pg: devuelve en orden los resultados encolados en estado.resultados.
+// Cliente falso de pg: si estado.errorBase está definido, la función de stock lo lanza.
 const fakeClient = {
-    query: async () => {
-        estado.queries++;
-        return estado.resultados.shift() || { rows: [], rowCount: 1 };
+    query: async (texto) => {
+        if (/sp_\w+\(/.test(texto) && estado.errorBase) throw estado.errorBase;
+        return { rows: [{ id_barril: 3, estado_nuevo: 'Retirado' }], rowCount: 1 };
     }
 };
 install('../config/db', {
@@ -46,52 +46,51 @@ const fakeRes = () => {
     res.send = () => res;
     return res;
 };
+const usuario = { id: 1, id_empleado: 1 };
 
 test.beforeEach(() => {
-    estado = { resultados: [], eventos: [], queries: 0, redisCaido: false };
+    estado = { eventos: [], redisCaido: false, errorBase: null };
 });
 
-test('conectar barril: invalida stock:muro:resumen después del commit', async () => {
-    // Arrange: lock de la canilla, canilla libre, barril sin canilla (no 'Conectado' ni 'Agotado') y UPDATE que afecta 1 fila
-    estado.resultados = [{ rows: [{ id_canilla: 8 }] }, { rows: [] }, { rows: [{ estado: 'Retirado', id_canilla: null }] }, { rows: [], rowCount: 1 }];
-    const req = { body: { id_barril: 2, id_canilla: 8 }, usuario: { id: 1, id_empleado: 1 } };
+test('conectar barril: invalida stock:resumen:cervezas después del commit', async () => {
+    // Arrange
     const res = fakeRes();
     // Act
-    await conectarBarril(req, res);
+    await conectarBarril({ body: { id_barril: 8, id_canilla: 8 }, usuario }, res);
     // Assert
     assert.equal(res.statusCode, 200);
-    assert.deepEqual(estado.eventos, ['commit', 'del:stock:muro:resumen']);
+    assert.deepEqual(estado.eventos, ['commit', 'del:stock:resumen:cervezas']);
 });
 
-test('conectar barril: si la canilla está ocupada responde 409 y no toca la caché', async () => {
-    // Arrange: lock de la canilla; ya hay un barril conectado en ella
-    estado.resultados = [{ rows: [{ id_canilla: 1 }] }, { rows: [{ id_barril: 1 }] }];
+test('conectar barril: canilla ocupada (OM130) → 409 y no toca la caché', async () => {
+    // Arrange
+    estado.errorBase = Object.assign(new Error('La canilla ya tiene un barril conectado.'), { code: 'OM130' });
     const res = fakeRes();
     // Act
-    await conectarBarril({ body: { id_barril: 2, id_canilla: 1 }, usuario: { id: 1, id_empleado: 1 } }, res);
-    // Assert: 409 (conflicto), antes 400
+    await conectarBarril({ body: { id_barril: 8, id_canilla: 1 }, usuario }, res);
+    // Assert
     assert.equal(res.statusCode, 409);
+    assert.equal(res.body.codigo, 'CANILLA_OCUPADA');
     assert.deepEqual(estado.eventos, ['rollback']);
 });
 
-test('retirar barril: invalida la caché después del UPDATE', async () => {
-    // Arrange: el barril existe y está conectado
-    estado.resultados = [{ rows: [{ id_barril: 3, estado: 'Conectado' }] }, { rows: [], rowCount: 1 }];
+test('retirar barril: invalida la caché después del commit', async () => {
+    // Arrange
     const res = fakeRes();
     // Act
-    await retirarBarril({ params: { id: 3 } }, res);
+    await retirarBarril({ params: { id: 3 }, body: { motivo: 'Fin de temporada' }, query: {}, usuario }, res);
     // Assert
-    assert.equal(res.statusCode, 204);
-    assert.deepEqual(estado.eventos, ['del:stock:muro:resumen']);
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(estado.eventos, ['commit', 'del:stock:resumen:cervezas']);
 });
 
-test('retirar barril: con Redis caído la operación igual responde 204', async () => {
+test('retirar barril: con Redis caído la operación igual responde 200', async () => {
     // Arrange
-    estado.resultados = [{ rows: [{ id_barril: 3, estado: 'Conectado' }] }, { rows: [], rowCount: 1 }];
     estado.redisCaido = true;
     const res = fakeRes();
     // Act
-    await retirarBarril({ params: { id: 3 } }, res);
+    await retirarBarril({ params: { id: 3 }, body: {}, query: { motivo: 'Rotura' }, usuario }, res);
     // Assert: el cambio ya está confirmado; la caché vence sola por TTL (60 s)
-    assert.equal(res.statusCode, 204);
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(estado.eventos, ['commit']);
 });

@@ -2,7 +2,7 @@
 /**
  * Inicialización de la base PostgreSQL de Cervecería Ombú.
  *
- * Corre en orden las migraciones de db/postgres/ (001 → 005 → 090) contra DATABASE_URL.
+ * Corre en orden las migraciones de db/postgres/ (001 → 006 → 090) contra DATABASE_URL.
  * NO es destructivo: los scripts son re-ejecutables (CREATE ... IF NOT EXISTS,
  * ON CONFLICT DO NOTHING), no borran tablas ni datos y se pueden correr sobre una
  * base que ya tiene datos.

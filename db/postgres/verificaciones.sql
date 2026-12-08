@@ -182,7 +182,7 @@ FROM sp_cambiar_barril_canilla(
     'Demostración académica de cambio de barril en canilla 1.'
 );
 
-\echo '--- Después (el anterior queda Retirado con su remanente; el nuevo, Conectado):'
+\echo '--- Después (desde 006: el anterior vuelve a En depósito con su remanente, sin datos de conexión; el nuevo, Conectado):'
 SELECT b.id_barril, b.id_canilla, c.nombre AS cerveza, b.litros_restantes, b.estado,
        b.fecha_conexion, b.fecha_desconexion
 FROM barril b JOIN cerveza c ON c.id_cerveza = b.id_cerveza
@@ -229,7 +229,30 @@ BEGIN
     EXCEPTION WHEN SQLSTATE 'OM113' THEN
         RAISE NOTICE 'OK OM113: %', SQLERRM;
     END;
+    -- 006_stock_api.sql
+    BEGIN
+        PERFORM sp_conectar_barril(2, 11, 1, 'x');          -- canilla 2 ocupada
+        RAISE EXCEPTION 'ERROR DE PRUEBA: no falló';
+    EXCEPTION WHEN SQLSTATE 'OM130' THEN
+        RAISE NOTICE 'OK OM130: %', SQLERRM;
+    END;
+    BEGIN
+        PERFORM sp_desconectar_barril(11, 1, 'x');          -- barril 11 está En depósito
+        RAISE EXCEPTION 'ERROR DE PRUEBA: no falló';
+    EXCEPTION WHEN SQLSTATE 'OM134' THEN
+        RAISE NOTICE 'OK OM134: %', SQLERRM;
+    END;
+    BEGIN
+        PERFORM sp_retirar_barril(2, 1, 'x');               -- barril 2 está Conectado
+        RAISE EXCEPTION 'ERROR DE PRUEBA: no falló';
+    EXCEPTION WHEN SQLSTATE 'OM135' THEN
+        RAISE NOTICE 'OK OM135: %', SQLERRM;
+    END;
 END $$;
+
+\echo '--- 006: un barril de la semilla se desconecta (vuelve a En depósito) y se vuelve a conectar:'
+SELECT estado_anterior, estado_nuevo, litros_restantes FROM sp_desconectar_barril(3, 1, 'Demostración 006: desconectar.');
+SELECT estado_barril, estado_canilla FROM sp_conectar_barril(3, 3, 1, 'Demostración 006: reconectar.');
 
 ROLLBACK;
 

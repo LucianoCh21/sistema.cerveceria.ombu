@@ -15,7 +15,8 @@ const tests = [
     'dia6_integracion_cruzada.test.js',
     'nfc_formatos_sin_barril.test.js',
     'nfc_tap_canilla.test.js',
-    'rabbitmq_logs.test.js'
+    'rabbitmq_logs.test.js',
+    'stock_service.test.js'
 ].map(file => join(__dirname, 'tests', file));
 
 // Keep dotenv's default lookup outside the repository.

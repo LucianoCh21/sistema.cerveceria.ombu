@@ -101,11 +101,12 @@ const consulta = async (texto, p = []) => {
         db.recargas.push({ id_tarjeta: p[0], id_empleado: p[1], monto: p[2], medio_pago: p[3] });
         return { rows: [{ id_recarga: db.recargas.length, fecha_hora: new Date() }] };
     }
-    // Conectar barril: canilla libre, barril en depósito, UPDATE ok
-    if (/FROM canilla WHERE id_canilla = \$1 FOR UPDATE/.test(texto)) return { rows: [{ id_canilla: p[0] }] };
-    if (/FROM barril\s+WHERE id_canilla = \$1 AND estado = 'Conectado'/.test(texto)) return { rows: [] };
-    if (/SELECT estado, id_canilla\s+FROM barril/.test(texto)) return { rows: [{ estado: 'En depósito', id_canilla: null }] };
-    if (/UPDATE barril/.test(texto)) return { rows: [], rowCount: 1 };
+    // Stock: la lógica está en la base; el doble responde como las funciones de 006_stock_api.sql
+    if (/set_config\('ombu\.stock_usuario'/.test(texto)) return { rows: [{}] };
+    if (/count\(\*\)::int AS total FROM movimientostockbarril/.test(texto)) return { rows: [{ total: 0 }] };
+    if (/sp_conectar_barril|sp_cambiar_barril_canilla/.test(texto)) {
+        return { rows: [{ id_canilla: p[0], id_barril_anterior: null, id_barril_nuevo: p[1], estado_barril: 'Conectado', estado_canilla: 'Activa' }] };
+    }
     return { rows: [], rowCount: 0 };
 };
 install('../config/db', {
@@ -278,6 +279,34 @@ describe('Seguridad: autenticación, permisos y recargas', () => {
         const res = await request(app).post('/api/barriles/conectar')
             .set('Authorization', `Bearer ${tokenDe(2)}`).send({ id_barril: 8, id_canilla: 8 });
         assert.equal(res.status, 200, JSON.stringify(res.body));
+    });
+
+    it('rol sin permiso: Cajero que cambia el barril de una canilla → 403; el Encargado → 200', async () => {
+        const cajero = await request(app).post('/api/canillas/1/cambiar-barril')
+            .set('Authorization', `Bearer ${tokenDe(3)}`).send({ id_barril: 8, motivo: 'Cambio' });
+        const encargado = await request(app).post('/api/canillas/1/cambiar-barril')
+            .set('Authorization', `Bearer ${tokenDe(2)}`).send({ id_barril: 8, motivo: 'Cambio' });
+        assert.equal(cajero.status, 403);
+        assert.equal(db.auditoria.at(-1).recurso, 'POST /api/canillas/1/cambiar-barril');
+        assert.equal(encargado.status, 200, JSON.stringify(encargado.body));
+        assert.equal(encargado.body.cambio.id_barril_nuevo, 8);
+    });
+
+    it('matriz de stock: el Cajero consulta (resumen, depósito, movimientos) pero no recibe, ajusta ni retira', async () => {
+        const token = tokenDe(3);
+        const ver = await Promise.all(['/api/stock/resumen', '/api/stock/deposito', '/api/stock/movimientos']
+            .map((ruta) => request(app).get(ruta).set('Authorization', `Bearer ${token}`)));
+        assert.deepEqual(ver.map((r) => r.status), [200, 200, 200]);
+        const operar = await Promise.all([
+            request(app).post('/api/stock/recepciones').set('Authorization', `Bearer ${token}`).send({}),
+            request(app).get('/api/stock/catalogo').set('Authorization', `Bearer ${token}`),
+            request(app).post('/api/barriles/8/ajuste').set('Authorization', `Bearer ${token}`).send({ litros: 1, motivo: 'x' }),
+            request(app).post('/api/barriles/8/desconectar').set('Authorization', `Bearer ${token}`).send({ motivo: 'x' }),
+            request(app).delete('/api/barriles/8').set('Authorization', `Bearer ${token}`).send({ motivo: 'x' })
+        ]);
+        assert.deepEqual(operar.map((r) => r.status), [403, 403, 403, 403, 403]);
+        const terminal = await request(app).get('/api/stock/resumen').set('Authorization', `Bearer ${tokenDe(4)}`);
+        assert.equal(terminal.status, 403);
     });
 
     it('matriz: la Terminal no lista tarjetas (403) y el Cajero sí (200); el Admin no despacha (403)', async () => {

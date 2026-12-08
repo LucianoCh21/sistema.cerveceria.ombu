@@ -8,7 +8,7 @@ const { urlFirmada } = require('./comprobanteFirma');
  * Servicio de Negocio de Despachos y Cobros Transaccionales
  */
 class DespachoService {
-    async procesarDespacho({ idempotencyKey, idTarjeta, idCanilla, idFormato }) {
+    async procesarDespacho({ idempotencyKey, idTarjeta, idCanilla, idFormato, idUsuario = null }) {
         if (!idempotencyKey) {
             const err = new Error("La cabecera 'Idempotency-Key' es obligatoria para garantizar la integridad del cobro.");
             err.codigo = "MISSING_IDEMPOTENCY_KEY";
@@ -60,7 +60,7 @@ class DespachoService {
 
         let confirmado = false;
         try {
-            return await this.cobrarConSesion({ idempotencyKey, idTarjeta, idCanilla, formatoId, alConfirmar: () => { confirmado = true; } });
+            return await this.cobrarConSesion({ idempotencyKey, idTarjeta, idCanilla, formatoId, idUsuario, alConfirmar: () => { confirmado = true; } });
         } catch (err) {
             // Si no llegó al commit no hubo cobro: se libera la clave para permitir reintentar.
             if (!confirmado) await liberarIdempotencia(idempotencyKey);
@@ -72,7 +72,7 @@ class DespachoService {
      * Valida y consume la sesión NFC y ejecuta la transacción de cobro.
      * Sólo se invoca con la Idempotency-Key ya reservada por procesarDespacho.
      */
-    async cobrarConSesion({ idempotencyKey, idTarjeta, idCanilla, formatoId, alConfirmar }) {
+    async cobrarConSesion({ idempotencyKey, idTarjeta, idCanilla, formatoId, alConfirmar, idUsuario = null }) {
         // 2. Validación de Sesión Efímera en Redis (Control de TTL 45s y Canilla)
         const sesion = await getNfcSession(idTarjeta);
         if (!sesion) {
@@ -162,7 +162,7 @@ class DespachoService {
 
                 // 7. Contexto de stock + descuento de litros: el trigger registra el movimiento
                 // como 'Despacho' con su id_despacho y canilla.
-                await despachoRepo.marcarContextoStockDespacho(client, idCanilla, despachoInsertado.id_despacho);
+                await despachoRepo.marcarContextoStockDespacho(client, idCanilla, despachoInsertado.id_despacho, idUsuario);
                 await despachoRepo.descontarLitrosBarril(client, barrilActivo.id_barril, volumenLitros);
 
                 // 8. Construir evento y guardar en eventooutbox (F-07)
